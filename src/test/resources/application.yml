@@ -1,0 +1,22 @@
+spring:
+  cloud:
+    config:
+      enabled: false
+  config:
+    import: ""
+
+cazka:
+  security:
+    jwt:
+      issuer: cazka-auth-service
+  core:
+    device-registry-base-url: http://localhost:8082
+    session-service-base-url: http://localhost:8087
+    billing-service-base-url: http://localhost:8084
+    card-service-base-url: http://localhost:8085
+    telemetry-service-base-url: http://localhost:8088
+    analytics-service-base-url: http://localhost:8089
+    http-connect-timeout-ms: 1000
+    http-read-timeout-ms: 2000
+    analytics-ingest-enabled: true
+    mqtt-transport-mode: stub
