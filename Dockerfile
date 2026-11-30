@@ -1,4 +1,4 @@
-FROM maven:3.9.9-eclipse-temurin-25 AS builder
+FROM eclipse-temurin:25-jdk-alpine AS builder
 WORKDIR /workspace
 COPY pom.xml .
 COPY mvnw .
