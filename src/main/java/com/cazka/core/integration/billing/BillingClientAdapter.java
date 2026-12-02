@@ -8,6 +8,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
+import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestClient;
 
 @Component
@@ -44,6 +45,11 @@ public class BillingClientAdapter implements BillingPort {
                         HttpStatus.SERVICE_UNAVAILABLE);
             }
             return res;
+        } catch (HttpClientErrorException.NotFound ex) {
+            throw new CoreException(
+                    "ERR_ACTIVE_TARIFF_NOT_FOUND",
+                    "Konfigurasi tarif aktif belum tersedia",
+                    HttpStatus.SERVICE_UNAVAILABLE);
         } catch (CoreException ex) {
             throw ex;
         } catch (Exception ex) {
@@ -74,6 +80,11 @@ public class BillingClientAdapter implements BillingPort {
                         HttpStatus.BAD_GATEWAY);
             }
             return res;
+        } catch (HttpClientErrorException.NotFound ex) {
+            throw new CoreException(
+                    "ERR_TARIFF_NOT_FOUND",
+                    "Konfigurasi tarif sesi tidak ditemukan",
+                    HttpStatus.BAD_GATEWAY);
         } catch (CoreException ex) {
             throw ex;
         } catch (Exception ex) {

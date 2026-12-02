@@ -20,3 +20,11 @@ cazka:
     http-read-timeout-ms: 2000
     analytics-ingest-enabled: true
     mqtt-transport-mode: stub
+
+management:
+  otlp:
+    metrics:
+      export:
+        enabled: false
+  tracing:
+    enabled: false
