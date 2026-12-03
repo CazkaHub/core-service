@@ -43,6 +43,7 @@
                     <includeMdcKeyName>errorCode</includeMdcKeyName>
                     <includeMdcKeyName>userId</includeMdcKeyName>
                     <includeMdcKeyName>deviceId</includeMdcKeyName>
+                    <includeMdcKeyName>mqttTopic</includeMdcKeyName>
                     <includeMdcKeyName>stationId</includeMdcKeyName>
                     <includeMdcKeyName>lockerId</includeMdcKeyName>
                     <includeMdcKeyName>sessionId</includeMdcKeyName>

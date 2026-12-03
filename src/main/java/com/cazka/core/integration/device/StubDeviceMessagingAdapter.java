@@ -6,9 +6,14 @@ import java.util.Map;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 
 @Component
+@ConditionalOnProperty(
+        name = "cazka.core.mqtt-transport-mode",
+        havingValue = "stub",
+        matchIfMissing = true)
 public class StubDeviceMessagingAdapter implements DeviceMessagingPort {
 
     private static final Logger log = LoggerFactory.getLogger(StubDeviceMessagingAdapter.class);
