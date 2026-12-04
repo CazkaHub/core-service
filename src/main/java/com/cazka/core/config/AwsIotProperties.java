@@ -18,8 +18,10 @@ public class AwsIotProperties {
     private String privateKeyPem = "";
     private String clientIdPrefix = "cazka-core-service-";
     private int connectTimeoutSeconds = 15;
-    private int keepAliveIntervalSeconds = 60;
-    private long connectionRetryDelayMs = 5000;
+    private int keepAliveIntervalSeconds = 30;
+    private long connectionRetryDelayMs = 2000;
+    private long healthCheckIntervalMs = 5000;
+    private long listenerHeartbeatLogIntervalMs = 10000;
     private int maxInflight = 100;
     private long publishTimeoutMs = 10000;
 }

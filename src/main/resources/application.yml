@@ -11,3 +11,7 @@ spring:
       enabled: true
   config:
     import: optional:configserver:${CAZKA_CONFIG_SERVER_URI:http://localhost:8888}
+
+cazka:
+  core:
+    mqtt-transport-mode: ${CAZKA_MQTT_TRANSPORT_MODE:aws-iot}

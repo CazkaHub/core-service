@@ -20,7 +20,10 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 import javax.net.ssl.SSLSocketFactory;
 import lombok.AllArgsConstructor;
@@ -59,7 +62,10 @@ import tools.jackson.databind.ObjectMapper;
  */
 @Slf4j
 @Component
-@ConditionalOnProperty(name = "cazka.core.mqtt-transport-mode", havingValue = "aws-iot")
+@ConditionalOnProperty(
+        name = "cazka.core.mqtt-transport-mode",
+        havingValue = "aws-iot",
+        matchIfMissing = true)
 @RequiredArgsConstructor(onConstructor_ = @Autowired)
 public class AwsIotMqttDeviceMessagingAdapter
         implements DeviceMessagingPort, MqttCallbackExtended, SmartLifecycle {
@@ -82,10 +88,16 @@ public class AwsIotMqttDeviceMessagingAdapter
 
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicBoolean subscribedForCurrentSession = new AtomicBoolean(false);
+    private final AtomicLong inboundMessagesReceived = new AtomicLong(0);
+    private final AtomicLong disconnectedSinceNanos = new AtomicLong(0);
+    private final AtomicLong lastHeartbeatLogNanos = new AtomicLong(0);
+    private final Object connectionLock = new Object();
+    private final Object subscriptionLock = new Object();
 
     private volatile IMqttClient mqttClient;
     private volatile boolean preconfiguredClient;
     private volatile ExecutorService inboundExecutor = Executors.newVirtualThreadPerTaskExecutor();
+    private volatile ScheduledExecutorService watchdogScheduler;
 
     void configureForTest(IMqttClient client, ExecutorService executor) {
         this.mqttClient = client;
@@ -93,6 +105,19 @@ public class AwsIotMqttDeviceMessagingAdapter
         if (executor != null) {
             this.inboundExecutor = executor;
         }
+    }
+
+    public boolean isConnected() {
+        IMqttClient client = this.mqttClient;
+        return client != null && client.isConnected();
+    }
+
+    public boolean isSubscribed() {
+        return subscribedForCurrentSession.get();
+    }
+
+    public long getInboundMessagesReceived() {
+        return inboundMessagesReceived.get();
     }
 
     // ==================== PRODUCE (MQTT-04 & MQTT-05) ====================
@@ -229,53 +254,82 @@ public class AwsIotMqttDeviceMessagingAdapter
 
     @Override
     public void connectComplete(boolean reconnect, String serverURI) {
-        IMqttClient client = this.mqttClient;
-        String clientId = client != null ? client.getClientId() : "unknown";
-        log.info(
-                "AWS IoT Core MQTT connected: reconnect={}, serverURI={}, clientId={}",
-                reconnect,
-                serverURI,
-                clientId);
-        if (reconnect) {
-            subscribedForCurrentSession.set(false);
+        try {
+            IMqttClient client = this.mqttClient;
+            String clientId = client != null ? client.getClientId() : "unknown";
+            disconnectedSinceNanos.set(0L);
+            log.info(
+                    "AWS IoT Core MQTT connected: reconnect={}, serverURI={}, clientId={}",
+                    reconnect,
+                    serverURI,
+                    clientId);
+            if (reconnect) {
+                subscribedForCurrentSession.set(false);
+            }
+            // Offload blocking subscribe off Paho's callback thread to avoid CommsCallback
+            // deadlock.
+            getOrCreateInboundExecutor().submit(this::subscribeUplinkTopics);
+        } catch (Throwable ex) {
+            log.error(
+                    "Failed to schedule uplink topic subscription on connectComplete: {}",
+                    ex.getMessage(),
+                    ex);
         }
-        subscribeUplinkTopics();
     }
 
     @Override
     public void connectionLost(Throwable cause) {
         subscribedForCurrentSession.set(false);
+        disconnectedSinceNanos.compareAndSet(0L, System.nanoTime());
         if (cause instanceof MqttException mqttEx) {
+            Throwable root = mqttEx.getCause();
             log.warn(
-                    "AWS IoT Core MQTT connection lost: reasonCode={}, message={} (automatic reconnect enabled)",
+                    "AWS IoT Core MQTT connection lost: reasonCode={}, message={}, cause={} (automatic reconnect and watchdog recovery active)",
                     mqttEx.getReasonCode(),
-                    mqttEx.getMessage());
+                    mqttEx.getMessage(),
+                    root != null
+                            ? root.getClass().getSimpleName() + ": " + root.getMessage()
+                            : "none");
         } else {
             log.warn(
-                    "AWS IoT Core MQTT connection lost: {} (automatic reconnect enabled)",
-                    cause != null ? cause.getMessage() : "unknown");
+                    "AWS IoT Core MQTT connection lost: {} (automatic reconnect and watchdog recovery active)",
+                    cause != null
+                            ? cause.getClass().getSimpleName() + ": " + cause.getMessage()
+                            : "unknown");
         }
     }
 
     @Override
     public void messageArrived(String topic, MqttMessage message) {
-        byte[] payloadBytes =
-                message != null && message.getPayload() != null
-                        ? message.getPayload().clone()
-                        : new byte[0];
-        int qos = message != null ? message.getQos() : QOS_AT_MOST_ONCE;
-        boolean retained = message != null && message.isRetained();
-        boolean duplicate = message != null && message.isDuplicate();
+        try {
+            byte[] payloadBytes =
+                    message != null && message.getPayload() != null
+                            ? message.getPayload().clone()
+                            : new byte[0];
+            int qos = message != null ? message.getQos() : QOS_AT_MOST_ONCE;
+            boolean retained = message != null && message.isRetained();
+            boolean duplicate = message != null && message.isDuplicate();
+            inboundMessagesReceived.incrementAndGet();
 
-        log.debug(
-                "Inbound AWS IoT Core MQTT frame queued: topic={}, qos={}, retained={}, duplicate={}, payloadBytes={}",
-                topic,
-                qos,
-                retained,
-                duplicate,
-                payloadBytes.length);
-        inboundExecutor.submit(
-                () -> handleInboundMessage(topic, payloadBytes, qos, retained, duplicate));
+            log.debug(
+                    "Inbound AWS IoT Core MQTT frame queued: topic={}, qos={}, retained={}, duplicate={}, payloadBytes={}",
+                    topic,
+                    qos,
+                    retained,
+                    duplicate,
+                    payloadBytes.length);
+            getOrCreateInboundExecutor()
+                    .submit(() ->
+                            handleInboundMessage(topic, payloadBytes, qos, retained, duplicate));
+        } catch (Throwable ex) {
+            // Never propagate exceptions to Paho's CommsCallback thread, which would terminate the
+            // connection.
+            log.error(
+                    "Failed to enqueue inbound AWS IoT Core MQTT message for topic={}: {}",
+                    topic,
+                    ex.getMessage(),
+                    ex);
+        }
     }
 
     @Override
@@ -529,32 +583,50 @@ public class AwsIotMqttDeviceMessagingAdapter
         }
     }
 
-    private void subscribeUplinkTopics() {
-        IMqttClient client = this.mqttClient;
-        if (client == null || !client.isConnected()) {
-            return;
-        }
-        if (!subscribedForCurrentSession.compareAndSet(false, true)) {
-            return;
-        }
-        try {
-            String[] topics = new String[] {SUB_TAP, SUB_HARDWARE_STATE, SUB_TELEMETRY};
-            int[] qos = new int[] {QOS_AT_LEAST_ONCE, QOS_AT_LEAST_ONCE, QOS_AT_MOST_ONCE};
-            client.subscribe(topics, qos);
-            log.info(
-                    "Subscribed to AWS IoT Core uplink topics: {} (QoS {}), {} (QoS {}), {} (QoS {})",
-                    SUB_TAP,
-                    QOS_AT_LEAST_ONCE,
-                    SUB_HARDWARE_STATE,
-                    QOS_AT_LEAST_ONCE,
-                    SUB_TELEMETRY,
-                    QOS_AT_MOST_ONCE);
-        } catch (MqttException ex) {
-            subscribedForCurrentSession.set(false);
-            log.error(
-                    "Failed to subscribe to AWS IoT Core uplink topics: reasonCode={}, error={}",
-                    ex.getReasonCode(),
-                    ex.getMessage());
+    void subscribeUplinkTopics() {
+        synchronized (subscriptionLock) {
+            IMqttClient client = this.mqttClient;
+            if (client == null || !client.isConnected()) {
+                return;
+            }
+            if (subscribedForCurrentSession.get()) {
+                return;
+            }
+            try {
+                String[] topics = new String[] {SUB_TAP, SUB_HARDWARE_STATE, SUB_TELEMETRY};
+                int[] qos = new int[] {QOS_AT_LEAST_ONCE, QOS_AT_LEAST_ONCE, QOS_AT_MOST_ONCE};
+                client.subscribe(topics, qos);
+                subscribedForCurrentSession.set(true);
+                lastHeartbeatLogNanos.set(System.nanoTime());
+                log.info(
+                        "AWS IoT Core MQTT listener subscribed and actively listening: clientId={}, topics=[{} (QoS {}), {} (QoS {}), {} (QoS {})]",
+                        client.getClientId(),
+                        SUB_TAP,
+                        QOS_AT_LEAST_ONCE,
+                        SUB_HARDWARE_STATE,
+                        QOS_AT_LEAST_ONCE,
+                        SUB_TELEMETRY,
+                        QOS_AT_MOST_ONCE);
+            } catch (MqttException ex) {
+                subscribedForCurrentSession.set(false);
+                Throwable root = ex.getCause();
+                log.error(
+                        "Failed to subscribe to AWS IoT Core uplink topics: clientId={}, reasonCode={}, error={}, cause={}",
+                        client.getClientId(),
+                        ex.getReasonCode(),
+                        ex.getMessage(),
+                        root != null
+                                ? root.getClass().getSimpleName() + ": " + root.getMessage()
+                                : "none");
+            } catch (Exception ex) {
+                subscribedForCurrentSession.set(false);
+                log.error(
+                        "Unexpected error subscribing to AWS IoT Core uplink topics: clientId={}, errorType={}, error={}",
+                        client.getClientId(),
+                        ex.getClass().getSimpleName(),
+                        ex.getMessage(),
+                        ex);
+            }
         }
     }
 
@@ -565,46 +637,164 @@ public class AwsIotMqttDeviceMessagingAdapter
         if (!running.compareAndSet(false, true)) {
             return;
         }
-        if (inboundExecutor.isShutdown() || inboundExecutor.isTerminated()) {
-            inboundExecutor = Executors.newVirtualThreadPerTaskExecutor();
-        }
+        getOrCreateInboundExecutor();
+        watchdogScheduler =
+                Executors.newSingleThreadScheduledExecutor(runnable -> {
+                    Thread thread = new Thread(runnable, "aws-iot-mqtt-watchdog");
+                    thread.setDaemon(true);
+                    return thread;
+                });
         log.info(
-                "Starting AWS IoT Core MQTT adapter: endpoint={}:{}, region={}, clientIdPrefix={}",
-                awsIotProperties.getBrokerEndpoint(),
+                "Starting AWS IoT Core MQTT listener: endpoint={}:{}, region={}, clientIdPrefix={}, uplinkTopics=[{}, {}, {}]",
+                normalizeBrokerEndpoint(awsIotProperties.getBrokerEndpoint()),
                 awsIotProperties.getMqttPort(),
                 awsIotProperties.getRegion(),
-                awsIotProperties.getClientIdPrefix());
-        inboundExecutor.submit(this::connectWithRetry);
+                awsIotProperties.getClientIdPrefix(),
+                SUB_TAP,
+                SUB_HARDWARE_STATE,
+                SUB_TELEMETRY);
+        scheduleWatchdog(0L);
     }
 
-    private void connectWithRetry() {
-        while (running.get()) {
-            try {
-                connectInternal();
-                return;
-            } catch (Exception ex) {
-                log.error(
-                        "Failed to connect to AWS IoT Core MQTT broker {}:{}: {}; retrying in {}ms",
-                        awsIotProperties.getBrokerEndpoint(),
-                        awsIotProperties.getMqttPort(),
-                        ex.getMessage(),
-                        awsIotProperties.getConnectionRetryDelayMs());
-                try {
-                    Thread.sleep(awsIotProperties.getConnectionRetryDelayMs());
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    return;
-                }
+    private void scheduleWatchdog(long delayMs) {
+        ScheduledExecutorService scheduler = this.watchdogScheduler;
+        if (!running.get() || scheduler == null || scheduler.isShutdown()) {
+            return;
+        }
+        scheduler.schedule(this::runWatchdogCycle, Math.max(0L, delayMs), TimeUnit.MILLISECONDS);
+    }
+
+    private void runWatchdogCycle() {
+        if (!running.get()) {
+            return;
+        }
+        boolean healthy = false;
+        try {
+            healthy = ensureListening();
+        } catch (Throwable ex) {
+            log.error(
+                    "Unexpected error in AWS IoT Core MQTT listener watchdog: errorType={}, error={}",
+                    ex.getClass().getSimpleName(),
+                    ex.getMessage(),
+                    ex);
+        }
+        if (running.get()) {
+            long nextDelayMs =
+                    healthy
+                            ? Math.max(1000L, awsIotProperties.getHealthCheckIntervalMs())
+                            : Math.max(250L, awsIotProperties.getConnectionRetryDelayMs());
+            scheduleWatchdog(nextDelayMs);
+        }
+    }
+
+    boolean ensureListening() {
+        synchronized (connectionLock) {
+            if (!running.get()) {
+                return false;
             }
+            IMqttClient client = this.mqttClient;
+            if (client == null) {
+                try {
+                    connectInternal();
+                } catch (Exception ex) {
+                    logConnectFailure(ex);
+                    return false;
+                }
+                return isConnected() && isSubscribed();
+            }
+
+            if (!client.isConnected()) {
+                long now = System.nanoTime();
+                disconnectedSinceNanos.compareAndSet(0L, now);
+                long downMs = (now - disconnectedSinceNanos.get()) / 1_000_000L;
+                if (preconfiguredClient) {
+                    log.warn(
+                            "AWS IoT Core MQTT preconfigured client is disconnected ({}ms); waiting for reconnect",
+                            downMs);
+                    return false;
+                }
+                if (downMs >= awsIotProperties.getConnectionRetryDelayMs()) {
+                    log.warn(
+                            "AWS IoT Core MQTT client remained disconnected for {}ms; forcing clean reconnect to {}:{}",
+                            downMs,
+                            normalizeBrokerEndpoint(awsIotProperties.getBrokerEndpoint()),
+                            awsIotProperties.getMqttPort());
+                    this.mqttClient = null;
+                    subscribedForCurrentSession.set(false);
+                    closeClientQuietly(client);
+                    try {
+                        connectInternal();
+                    } catch (Exception ex) {
+                        logConnectFailure(ex);
+                        return false;
+                    }
+                    return isConnected() && isSubscribed();
+                }
+                log.info(
+                        "AWS IoT Core MQTT client is disconnected ({}ms); waiting for automatic reconnect",
+                        downMs);
+                return false;
+            }
+
+            disconnectedSinceNanos.set(0L);
+            if (!subscribedForCurrentSession.get()) {
+                log.warn(
+                        "AWS IoT Core MQTT client is connected (clientId={}) but uplink topics are not subscribed; subscribing now",
+                        client.getClientId());
+                subscribeUplinkTopics();
+                return isConnected() && isSubscribed();
+            }
+
+            long heartbeatIntervalMs = awsIotProperties.getListenerHeartbeatLogIntervalMs();
+            long lastLog = lastHeartbeatLogNanos.get();
+            if (heartbeatIntervalMs > 0
+                    && (lastLog == 0L || elapsedMs(lastLog) >= heartbeatIntervalMs)) {
+                lastHeartbeatLogNanos.set(System.nanoTime());
+                log.info(
+                        "AWS IoT Core MQTT listener active: status=LISTENING, connected=true, subscribed=true, clientId={}, broker={}:{}, topics=[{}, {}, {}], inboundMessagesReceived={}",
+                        client.getClientId(),
+                        normalizeBrokerEndpoint(awsIotProperties.getBrokerEndpoint()),
+                        awsIotProperties.getMqttPort(),
+                        SUB_TAP,
+                        SUB_HARDWARE_STATE,
+                        SUB_TELEMETRY,
+                        inboundMessagesReceived.get());
+            }
+            return true;
+        }
+    }
+
+    private void logConnectFailure(Exception ex) {
+        String endpoint = normalizeBrokerEndpoint(awsIotProperties.getBrokerEndpoint());
+        Throwable root = ex.getCause();
+        if (ex instanceof MqttException mqttEx) {
+            log.error(
+                    "Failed to connect to AWS IoT Core MQTT broker {}:{}: reasonCode={}, error={}, cause={}; retrying in {}ms",
+                    endpoint,
+                    awsIotProperties.getMqttPort(),
+                    mqttEx.getReasonCode(),
+                    mqttEx.getMessage(),
+                    root != null
+                            ? root.getClass().getSimpleName() + ": " + root.getMessage()
+                            : "none",
+                    awsIotProperties.getConnectionRetryDelayMs());
+        } else {
+            log.error(
+                    "Failed to connect to AWS IoT Core MQTT broker {}:{}: errorType={}, error={}, cause={}; retrying in {}ms",
+                    endpoint,
+                    awsIotProperties.getMqttPort(),
+                    ex.getClass().getSimpleName(),
+                    ex.getMessage(),
+                    root != null
+                            ? root.getClass().getSimpleName() + ": " + root.getMessage()
+                            : "none",
+                    awsIotProperties.getConnectionRetryDelayMs());
         }
     }
 
     private void connectInternal() throws Exception {
-        String brokerUrl =
-                "ssl://"
-                        + awsIotProperties.getBrokerEndpoint()
-                        + ":"
-                        + awsIotProperties.getMqttPort();
+        String endpoint = normalizeBrokerEndpoint(awsIotProperties.getBrokerEndpoint());
+        String brokerUrl = "ssl://" + endpoint + ":" + awsIotProperties.getMqttPort();
         String clientId =
                 awsIotProperties.getClientIdPrefix() + UUID.randomUUID().toString().substring(0, 8);
 
@@ -616,6 +806,7 @@ public class AwsIotMqttDeviceMessagingAdapter
 
         MqttConnectOptions options = new MqttConnectOptions();
         options.setSocketFactory(sslSocketFactory);
+        options.setMqttVersion(MqttConnectOptions.MQTT_VERSION_3_1_1);
         options.setCleanSession(true);
         options.setAutomaticReconnect(true);
         options.setConnectionTimeout(awsIotProperties.getConnectTimeoutSeconds());
@@ -626,7 +817,11 @@ public class AwsIotMqttDeviceMessagingAdapter
         boolean createdNewClient = false;
         if (client == null) {
             MqttClient pahoClient = new MqttClient(brokerUrl, clientId, new MemoryPersistence());
-            pahoClient.setTimeToWait(awsIotProperties.getPublishTimeoutMs());
+            long timeToWaitMs =
+                    Math.max(
+                            awsIotProperties.getPublishTimeoutMs(),
+                            awsIotProperties.getConnectTimeoutSeconds() * 1000L);
+            pahoClient.setTimeToWait(timeToWaitMs);
             client = pahoClient;
             createdNewClient = true;
         }
@@ -642,7 +837,9 @@ public class AwsIotMqttDeviceMessagingAdapter
                     awsIotProperties.getKeepAliveIntervalSeconds(),
                     awsIotProperties.getMaxInflight());
             client.connect(options);
-            // Safety fallback in case the underlying IMqttClient did not invoke connectComplete.
+            disconnectedSinceNanos.set(0L);
+            // Subscribe immediately after connect returns (synchronized with connectComplete
+            // fallback).
             subscribeUplinkTopics();
         } catch (Exception ex) {
             if (createdNewClient && !preconfiguredClient) {
@@ -659,7 +856,13 @@ public class AwsIotMqttDeviceMessagingAdapter
             return;
         }
         subscribedForCurrentSession.set(false);
-        log.info("Stopping AWS IoT Core MQTT adapter");
+        disconnectedSinceNanos.set(0L);
+        log.info("Stopping AWS IoT Core MQTT listener");
+        ScheduledExecutorService scheduler = this.watchdogScheduler;
+        if (scheduler != null) {
+            scheduler.shutdownNow();
+            this.watchdogScheduler = null;
+        }
         IMqttClient client = this.mqttClient;
         if (client != null) {
             closeClientQuietly(client);
@@ -672,6 +875,33 @@ public class AwsIotMqttDeviceMessagingAdapter
     @Override
     public boolean isRunning() {
         return running.get();
+    }
+
+    private ExecutorService getOrCreateInboundExecutor() {
+        ExecutorService executor = this.inboundExecutor;
+        if (executor == null || executor.isShutdown() || executor.isTerminated()) {
+            executor = Executors.newVirtualThreadPerTaskExecutor();
+            this.inboundExecutor = executor;
+        }
+        return executor;
+    }
+
+    static String normalizeBrokerEndpoint(String rawEndpoint) {
+        if (rawEndpoint == null) {
+            return "";
+        }
+        String normalized = rawEndpoint.trim();
+        if (normalized.startsWith("ssl://")) {
+            normalized = normalized.substring("ssl://".length());
+        } else if (normalized.startsWith("tls://")) {
+            normalized = normalized.substring("tls://".length());
+        } else if (normalized.startsWith("https://")) {
+            normalized = normalized.substring("https://".length());
+        }
+        while (normalized.endsWith("/")) {
+            normalized = normalized.substring(0, normalized.length() - 1);
+        }
+        return normalized;
     }
 
     private void closeClientQuietly(IMqttClient client) {

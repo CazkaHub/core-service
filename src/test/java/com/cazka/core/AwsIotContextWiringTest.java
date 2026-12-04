@@ -27,5 +27,6 @@ class AwsIotContextWiringTest {
     @Test
     void awsIotMqttAdapterIsWiredWithoutCircularDependency() {
         assertThat(deviceMessagingPort).isInstanceOf(AwsIotMqttDeviceMessagingAdapter.class);
+        assertThat(((AwsIotMqttDeviceMessagingAdapter) deviceMessagingPort).isRunning()).isTrue();
     }
 }

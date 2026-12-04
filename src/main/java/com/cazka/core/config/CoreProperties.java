@@ -40,6 +40,6 @@ public class CoreProperties {
         private int httpConnectTimeoutMs = 2000;
         private int httpReadTimeoutMs = 5000;
         private boolean analyticsIngestEnabled = true;
-        private String mqttTransportMode = "stub";
+        private String mqttTransportMode = "aws-iot";
     }
 }

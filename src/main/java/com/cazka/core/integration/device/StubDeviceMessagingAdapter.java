@@ -2,6 +2,7 @@ package com.cazka.core.integration.device;
 
 import com.cazka.core.tap.domain.CommandAction;
 import com.cazka.core.tap.domain.DisplayScreenType;
+import jakarta.annotation.PostConstruct;
 import java.util.Map;
 import java.util.UUID;
 import lombok.extern.slf4j.Slf4j;
@@ -10,11 +11,14 @@ import org.springframework.stereotype.Component;
 
 @Slf4j
 @Component
-@ConditionalOnProperty(
-        name = "cazka.core.mqtt-transport-mode",
-        havingValue = "stub",
-        matchIfMissing = true)
+@ConditionalOnProperty(name = "cazka.core.mqtt-transport-mode", havingValue = "stub")
 public class StubDeviceMessagingAdapter implements DeviceMessagingPort {
+
+    @PostConstruct
+    void logStubModeWarning() {
+        log.warn(
+                "MQTT transport is running in STUB mode (cazka.core.mqtt-transport-mode=stub) — NOT connected to AWS IoT Core and NOT listening to uplink topics");
+    }
 
     @Override
     public String publishCommand(

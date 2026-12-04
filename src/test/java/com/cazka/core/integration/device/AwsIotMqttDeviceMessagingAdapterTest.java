@@ -1,9 +1,11 @@
 package com.cazka.core.integration.device;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -36,8 +38,10 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.AbstractExecutorService;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import org.eclipse.paho.client.mqttv3.IMqttClient;
+import org.eclipse.paho.client.mqttv3.MqttException;
 import org.eclipse.paho.client.mqttv3.MqttMessage;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -316,6 +320,63 @@ class AwsIotMqttDeviceMessagingAdapterTest {
         PrivateKey parsed = PemSslSocketFactoryBuilder.parsePrivateKey(pem);
         assertThat(parsed.getAlgorithm()).isEqualTo("RSA");
         assertThat(parsed.getEncoded()).isEqualTo(pair.getPrivate().getEncoded());
+    }
+
+    @Test
+    void watchdogRetriesSubscriptionAutomaticallyAfterInitialSubscribeFailure() throws Exception {
+        doThrow(new MqttException(MqttException.REASON_CODE_SUBSCRIBE_FAILED))
+                .doNothing()
+                .when(mqttClient)
+                .subscribe(any(String[].class), any(int[].class));
+
+        adapter.connectComplete(false, "ssl://test-ats.iot.ap-southeast-1.amazonaws.com:8883");
+        assertThat(adapter.isSubscribed()).isFalse();
+
+        // Simulate watchdog recovery cycle while adapter is running
+        adapter.start();
+        try {
+            long deadline = System.currentTimeMillis() + 3000L;
+            while (!adapter.isSubscribed() && System.currentTimeMillis() < deadline) {
+                Thread.sleep(25L);
+            }
+            assertThat(adapter.isSubscribed()).isTrue();
+            verify(mqttClient, times(2)).subscribe(any(String[].class), any(int[].class));
+        } finally {
+            adapter.stop();
+        }
+    }
+
+    @Test
+    void messageArrivedSwallowsExecutorRejectionSoPahoConnectionStaysAlive() {
+        ExecutorService rejectingExecutor = mock(ExecutorService.class);
+        when(rejectingExecutor.isShutdown()).thenReturn(false);
+        when(rejectingExecutor.isTerminated()).thenReturn(false);
+        when(rejectingExecutor.submit(any(Runnable.class)))
+                .thenThrow(new RejectedExecutionException("executor saturated"));
+        adapter.configureForTest(mqttClient, rejectingExecutor);
+
+        MqttMessage msg = new MqttMessage("{}".getBytes(StandardCharsets.UTF_8));
+        assertThatCode(() ->
+                        adapter.messageArrived(
+                                "chargelocker/v1/up/" + UUID.randomUUID() + "/tap", msg))
+                .doesNotThrowAnyException();
+        assertThat(adapter.getInboundMessagesReceived()).isEqualTo(1L);
+    }
+
+    @Test
+    void normalizeBrokerEndpointStripsSchemesSlashesAndWhitespace() {
+        assertThat(
+                        AwsIotMqttDeviceMessagingAdapter.normalizeBrokerEndpoint(
+                                "  ssl://abc-ats.iot.ap-southeast-1.amazonaws.com/  "))
+                .isEqualTo("abc-ats.iot.ap-southeast-1.amazonaws.com");
+        assertThat(
+                        AwsIotMqttDeviceMessagingAdapter.normalizeBrokerEndpoint(
+                                "https://abc-ats.iot.ap-southeast-1.amazonaws.com"))
+                .isEqualTo("abc-ats.iot.ap-southeast-1.amazonaws.com");
+        assertThat(
+                        AwsIotMqttDeviceMessagingAdapter.normalizeBrokerEndpoint(
+                                "abc-ats.iot.ap-southeast-1.amazonaws.com"))
+                .isEqualTo("abc-ats.iot.ap-southeast-1.amazonaws.com");
     }
 
     private static ExecutorService directExecutor() {

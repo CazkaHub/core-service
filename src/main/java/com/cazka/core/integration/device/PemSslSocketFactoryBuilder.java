@@ -164,6 +164,6 @@ final class PemSslSocketFactoryBuilder {
     }
 
     private static String normalizePem(String pem) {
-        return pem.replace("\\r\\n", "\n").replace("\\n", "\n").trim();
+        return pem.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\r\n", "\n").trim();
     }
 }
