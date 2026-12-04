@@ -6,17 +6,23 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.cazka.core.common.error.CoreException;
 import com.cazka.core.config.AwsIotProperties;
+import com.cazka.core.integration.card.CardPort;
+import com.cazka.core.integration.registry.RegistryPort;
 import com.cazka.core.tap.api.dto.HardwareStateEventRequest;
+import com.cazka.core.tap.api.dto.TapEventOutcomeResponse;
 import com.cazka.core.tap.api.dto.TapEventRequest;
 import com.cazka.core.tap.api.dto.TelemetryEventRequest;
 import com.cazka.core.tap.application.TapOrchestrationService;
 import com.cazka.core.tap.domain.CommandAction;
 import com.cazka.core.tap.domain.DisplayScreenType;
+import jakarta.validation.Validation;
+import jakarta.validation.Validator;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyPair;
@@ -28,7 +34,9 @@ import java.time.ZoneOffset;
 import java.util.Base64;
 import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.Executors;
+import java.util.concurrent.AbstractExecutorService;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.TimeUnit;
 import org.eclipse.paho.client.mqttv3.IMqttClient;
 import org.eclipse.paho.client.mqttv3.MqttMessage;
 import org.junit.jupiter.api.BeforeEach;
@@ -51,20 +59,28 @@ class AwsIotMqttDeviceMessagingAdapterTest {
     void setUp() {
         mqttClient = mock(IMqttClient.class);
         when(mqttClient.isConnected()).thenReturn(true);
+        when(mqttClient.getClientId()).thenReturn("cazka-core-service-test");
+
         tapOrchestrationService = mock(TapOrchestrationService.class);
+        when(tapOrchestrationService.processTap(any()))
+                .thenReturn(
+                        TapEventOutcomeResponse.builder()
+                                .accepted(true)
+                                .tapType("TAP_IN")
+                                .resultCode("SUCCESS")
+                                .build());
+
         ObjectProvider<TapOrchestrationService> provider = mock(ObjectProvider.class);
         when(provider.getObject()).thenReturn(tapOrchestrationService);
+
         objectMapper = new ObjectMapper();
+        Validator validator = Validation.buildDefaultValidatorFactory().getValidator();
         Clock fixedClock = Clock.fixed(Instant.parse("2026-12-03T16:00:00Z"), ZoneOffset.UTC);
 
         adapter =
                 new AwsIotMqttDeviceMessagingAdapter(
-                        new AwsIotProperties(),
-                        objectMapper,
-                        provider,
-                        fixedClock,
-                        mqttClient,
-                        Executors.newSingleThreadExecutor());
+                        new AwsIotProperties(), objectMapper, provider, validator, fixedClock);
+        adapter.configureForTest(mqttClient, directExecutor());
     }
 
     @Test
@@ -130,12 +146,15 @@ class AwsIotMqttDeviceMessagingAdapterTest {
     }
 
     @Test
-    void connectCompleteSubscribesToAllThreeUplinkTopicsWithPrdQos() throws Exception {
-        adapter.connectComplete(false, "ssl://test-ats.iot.ap-southeast-1.amazonaws.com:8883");
+    void connectCompleteSubscribesOnceAndResubscribesOnReconnect() throws Exception {
+        String uri = "ssl://test-ats.iot.ap-southeast-1.amazonaws.com:8883";
+        adapter.connectComplete(false, uri);
+        // Duplicate initial connect callback does not send redundant SUBSCRIBE packet
+        adapter.connectComplete(false, uri);
 
         ArgumentCaptor<String[]> topicsCaptor = ArgumentCaptor.forClass(String[].class);
         ArgumentCaptor<int[]> qosCaptor = ArgumentCaptor.forClass(int[].class);
-        verify(mqttClient).subscribe(topicsCaptor.capture(), qosCaptor.capture());
+        verify(mqttClient, times(1)).subscribe(topicsCaptor.capture(), qosCaptor.capture());
 
         assertThat(topicsCaptor.getValue())
                 .containsExactly(
@@ -143,45 +162,51 @@ class AwsIotMqttDeviceMessagingAdapterTest {
                         "chargelocker/v1/up/+/hardware-state",
                         "chargelocker/v1/up/+/telemetry");
         assertThat(qosCaptor.getValue()).containsExactly(1, 1, 0);
+
+        // Connection lost + automatic reconnect re-subscribes all uplink topics
+        adapter.connectionLost(new RuntimeException("broker timeout"));
+        adapter.connectComplete(true, uri);
+        verify(mqttClient, times(2)).subscribe(any(String[].class), any(int[].class));
     }
 
     @Test
-    void handleInboundTapHardwareStateAndTelemetryRouteToOrchestration() {
+    void messageArrivedRoutesTapHardwareStateAndTelemetryAutomatically() {
         UUID deviceId = UUID.randomUUID();
 
-        // MQTT-01 tap with cazka-esp32- prefix in topic
+        // MQTT-01 tap with cazka-esp32- prefix in topic (QoS 1)
         String tapJson =
                 """
                 {
-                  "cardUidHash": "a".repeat(64),
+                  "cardUidHash": "%s",
                   "idempotencyKey": "tap-key-001",
                   "currentEnergyWh": 12.50
                 }
                 """
-                        .replace("\"a\".repeat(64)", "\"" + "a".repeat(64) + "\"");
-        adapter.handleInboundMessage(
-                "chargelocker/v1/up/cazka-esp32-" + deviceId + "/tap",
-                tapJson.getBytes(StandardCharsets.UTF_8));
+                        .formatted("a".repeat(64));
+        MqttMessage tapMsg = new MqttMessage(tapJson.getBytes(StandardCharsets.UTF_8));
+        tapMsg.setQos(1);
+        adapter.messageArrived("chargelocker/v1/up/cazka-esp32-" + deviceId + "/tap", tapMsg);
 
         ArgumentCaptor<TapEventRequest> tapCaptor = ArgumentCaptor.forClass(TapEventRequest.class);
         verify(tapOrchestrationService).processTap(tapCaptor.capture());
         assertThat(tapCaptor.getValue().getDeviceId()).isEqualTo(deviceId);
         assertThat(tapCaptor.getValue().getIdempotencyKey()).isEqualTo("tap-key-001");
 
-        // MQTT-02 hardware-state
+        // MQTT-02 hardware-state (QoS 1, retained=true)
         String stateJson =
                 """
                 {
                   "doorState": "CLOSED",
                   "lockState": "LOCKED",
                   "relayState": "ON",
-                  "triggerEvent": "DOOR_CLOSED_LOCKED",
+                  "triggerEvent": "DOOR_CLOSED",
                   "initialMeterWh": 100.00
                 }
                 """;
-        adapter.handleInboundMessage(
-                "chargelocker/v1/up/" + deviceId + "/hardware-state",
-                stateJson.getBytes(StandardCharsets.UTF_8));
+        MqttMessage stateMsg = new MqttMessage(stateJson.getBytes(StandardCharsets.UTF_8));
+        stateMsg.setQos(1);
+        stateMsg.setRetained(true);
+        adapter.messageArrived("chargelocker/v1/up/" + deviceId + "/hardware-state", stateMsg);
 
         ArgumentCaptor<HardwareStateEventRequest> stateCaptor =
                 ArgumentCaptor.forClass(HardwareStateEventRequest.class);
@@ -189,7 +214,7 @@ class AwsIotMqttDeviceMessagingAdapterTest {
         assertThat(stateCaptor.getValue().getDeviceId()).isEqualTo(deviceId);
         assertThat(stateCaptor.getValue().getRelayState()).isEqualTo("ON");
 
-        // MQTT-03 telemetry
+        // MQTT-03 telemetry (QoS 0)
         String telemetryJson =
                 """
                 {
@@ -199,9 +224,9 @@ class AwsIotMqttDeviceMessagingAdapterTest {
                   "energyWh": 105.40
                 }
                 """;
-        adapter.handleInboundMessage(
-                "chargelocker/v1/up/" + deviceId + "/telemetry",
-                telemetryJson.getBytes(StandardCharsets.UTF_8));
+        MqttMessage telemetryMsg = new MqttMessage(telemetryJson.getBytes(StandardCharsets.UTF_8));
+        telemetryMsg.setQos(0);
+        adapter.messageArrived("chargelocker/v1/up/" + deviceId + "/telemetry", telemetryMsg);
 
         ArgumentCaptor<TelemetryEventRequest> telemetryCaptor =
                 ArgumentCaptor.forClass(TelemetryEventRequest.class);
@@ -209,6 +234,32 @@ class AwsIotMqttDeviceMessagingAdapterTest {
         assertThat(telemetryCaptor.getValue().getDeviceId()).isEqualTo(deviceId);
         assertThat(telemetryCaptor.getValue().getPowerW())
                 .isEqualByComparingTo(new BigDecimal("275.63"));
+    }
+
+    @Test
+    void handleInboundRejectsMalformedPayloadsWithoutInvokingOrchestration() {
+        UUID deviceId = UUID.randomUUID();
+
+        // Missing idempotencyKey in MQTT-01 tap
+        adapter.handleInboundMessage(
+                "chargelocker/v1/up/" + deviceId + "/tap",
+                "{\"cardUidHash\":\"abc\"}".getBytes(StandardCharsets.UTF_8));
+
+        // Missing relayState in MQTT-02 hardware-state
+        adapter.handleInboundMessage(
+                "chargelocker/v1/up/" + deviceId + "/hardware-state",
+                "{\"doorState\":\"CLOSED\",\"lockState\":\"LOCKED\"}"
+                        .getBytes(StandardCharsets.UTF_8));
+
+        // Negative voltageV in MQTT-03 telemetry
+        adapter.handleInboundMessage(
+                "chargelocker/v1/up/" + deviceId + "/telemetry",
+                "{\"voltageV\":-5.0,\"currentA\":1.0,\"powerW\":10.0,\"energyWh\":1.0}"
+                        .getBytes(StandardCharsets.UTF_8));
+
+        verify(tapOrchestrationService, never()).processTap(any());
+        verify(tapOrchestrationService, never()).processHardwareState(any());
+        verify(tapOrchestrationService, never()).processTelemetry(any());
     }
 
     @Test
@@ -233,6 +284,28 @@ class AwsIotMqttDeviceMessagingAdapterTest {
     }
 
     @Test
+    void lombokPortDtosPreserveExactJsonBooleanPropertyNames() throws Exception {
+        RegistryPort.DeviceContextDto devCtx =
+                objectMapper.readValue(
+                        "{\"isAllowedToTransact\":true,\"deviceStatus\":\"ACTIVE\"}",
+                        RegistryPort.DeviceContextDto.class);
+        assertThat(devCtx.isAllowedToTransact()).isTrue();
+
+        CardPort.VerifyCardResultDto verifyDto =
+                objectMapper.readValue(
+                        "{\"isValid\":true,\"currentBalance\":15000}",
+                        CardPort.VerifyCardResultDto.class);
+        assertThat(verifyDto.isValid()).isTrue();
+
+        CardPort.ChargeCardResultDto chargeDto =
+                objectMapper.readValue(
+                        "{\"paymentSuccess\":true,\"isIdempotentReplay\":true,\"balanceAfter\":10000}",
+                        CardPort.ChargeCardResultDto.class);
+        assertThat(chargeDto.isPaymentSuccess()).isTrue();
+        assertThat(chargeDto.getIdempotentReplay()).isTrue();
+    }
+
+    @Test
     void pemParserLoadsPkcs8PrivateKeyWithEscapedNewlines() throws Exception {
         KeyPairGenerator gen = KeyPairGenerator.getInstance("RSA");
         gen.initialize(2048);
@@ -243,5 +316,42 @@ class AwsIotMqttDeviceMessagingAdapterTest {
         PrivateKey parsed = PemSslSocketFactoryBuilder.parsePrivateKey(pem);
         assertThat(parsed.getAlgorithm()).isEqualTo("RSA");
         assertThat(parsed.getEncoded()).isEqualTo(pair.getPrivate().getEncoded());
+    }
+
+    private static ExecutorService directExecutor() {
+        return new AbstractExecutorService() {
+            private volatile boolean shutdown;
+
+            @Override
+            public void shutdown() {
+                shutdown = true;
+            }
+
+            @Override
+            public java.util.List<Runnable> shutdownNow() {
+                shutdown = true;
+                return java.util.List.of();
+            }
+
+            @Override
+            public boolean isShutdown() {
+                return shutdown;
+            }
+
+            @Override
+            public boolean isTerminated() {
+                return shutdown;
+            }
+
+            @Override
+            public boolean awaitTermination(long timeout, TimeUnit unit) {
+                return true;
+            }
+
+            @Override
+            public void execute(Runnable command) {
+                command.run();
+            }
+        };
     }
 }

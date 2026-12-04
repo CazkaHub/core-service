@@ -7,6 +7,7 @@ import com.cazka.core.manualoverride.api.dto.ManualUnlockResponse;
 import com.cazka.core.manualoverride.application.ManualUnlockUseCase;
 import java.time.Clock;
 import java.util.UUID;
+import lombok.RequiredArgsConstructor;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.core.Authentication;
@@ -18,15 +19,11 @@ import org.springframework.web.bind.annotation.RestController;
 
 @RestController
 @RequestMapping("/api/v1/lockers")
+@RequiredArgsConstructor
 public class ManualUnlockController {
 
     private final ManualUnlockUseCase manualUnlockUseCase;
     private final Clock clock;
-
-    public ManualUnlockController(ManualUnlockUseCase manualUnlockUseCase, Clock clock) {
-        this.manualUnlockUseCase = manualUnlockUseCase;
-        this.clock = clock;
-    }
 
     @PostMapping("/{lockerId}/manual-unlock")
     public ResponseEntity<ApiResponse<ManualUnlockResponse>> manualUnlock(

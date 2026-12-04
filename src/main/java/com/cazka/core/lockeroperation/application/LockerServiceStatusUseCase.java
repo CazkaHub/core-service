@@ -13,31 +13,20 @@ import java.time.Instant;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 
+@Slf4j
 @Service
+@RequiredArgsConstructor
 public class LockerServiceStatusUseCase {
-
-    private static final Logger log = LoggerFactory.getLogger(LockerServiceStatusUseCase.class);
 
     private final RegistryPort registryPort;
     private final SessionPort sessionPort;
     private final DeviceMessagingPort deviceMessagingPort;
     private final Clock clock;
-
-    public LockerServiceStatusUseCase(
-            RegistryPort registryPort,
-            SessionPort sessionPort,
-            DeviceMessagingPort deviceMessagingPort,
-            Clock clock) {
-        this.registryPort = registryPort;
-        this.sessionPort = sessionPort;
-        this.deviceMessagingPort = deviceMessagingPort;
-        this.clock = clock;
-    }
 
     public LockerServiceStatusResponse execute(
             UUID lockerId, LockerServiceStatusRequest request, UUID actorUserId) {
@@ -93,9 +82,11 @@ public class LockerServiceStatusUseCase {
                 mqttCommandSent = true;
             } catch (Exception ex) {
                 log.warn(
-                        "Registry updated locker status but MQTT publish failed: lockerId={}, status={}",
+                        "Registry updated locker status but MQTT publish failed: lockerId={}, deviceId={}, status={}, error={}",
                         lockerId,
-                        targetStatus);
+                        deviceId,
+                        targetStatus,
+                        ex.getMessage());
             }
         }
 
@@ -108,11 +99,12 @@ public class LockerServiceStatusUseCase {
                 updated.getStatus(),
                 mqttCommandSent);
 
-        return new LockerServiceStatusResponse(
-                lockerId,
-                updated.getStatus(),
-                updated.getOutOfServiceReason(),
-                mqttCommandSent,
-                updatedAt);
+        return LockerServiceStatusResponse.builder()
+                .lockerId(lockerId)
+                .status(updated.getStatus())
+                .reason(updated.getOutOfServiceReason())
+                .mqttCommandSent(mqttCommandSent)
+                .updatedAt(updatedAt)
+                .build();
     }
 }

@@ -8,6 +8,7 @@ import com.cazka.core.tap.api.dto.TelemetryEventRequest;
 import com.cazka.core.tap.application.TapOrchestrationService;
 import jakarta.validation.Valid;
 import java.time.Clock;
+import lombok.RequiredArgsConstructor;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -16,16 +17,11 @@ import org.springframework.web.bind.annotation.RestController;
 
 @RestController
 @RequestMapping("/internal/v1/iot")
+@RequiredArgsConstructor
 public class IotBridgeInternalController {
 
     private final TapOrchestrationService tapOrchestrationService;
     private final Clock clock;
-
-    public IotBridgeInternalController(
-            TapOrchestrationService tapOrchestrationService, Clock clock) {
-        this.tapOrchestrationService = tapOrchestrationService;
-        this.clock = clock;
-    }
 
     @PostMapping("/tap")
     public ResponseEntity<ApiResponse<TapEventOutcomeResponse>> handleTap(

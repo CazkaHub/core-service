@@ -1,0 +1,477 @@
+{
+  "$schema_info": {
+    "service": "core-service",
+    "transport": "AWS IoT Core MQTT (mTLS X.509 over TLSv1.2 port 8883)",
+    "catalogVersion": "CAZKA PRD v1.1 Section 12.4 / Core Service PRD v0.1",
+    "topicDeviceIdRules": {
+      "uplinkAcceptedFormats": [
+        "chargelocker/v1/up/{deviceId}/{eventType}",
+        "chargelocker/v1/up/cazka-esp32-{deviceId}/{eventType}"
+      ],
+      "downlinkFormat": "chargelocker/v1/down/{deviceId}/{channel}",
+      "spoofProtection": "If payload includes deviceId, it MUST equal the {deviceId} extracted from the MQTT topic."
+    }
+  },
+  "subscriberTopics": {
+    "MQTT-01_tap": {
+      "mqttId": "MQTT-01",
+      "direction": "ESP32 -> Core Service",
+      "subscriptionWildcard": "chargelocker/v1/up/+/tap",
+      "topicPattern": "chargelocker/v1/up/{deviceId}/tap",
+      "qos": 1,
+      "retained": false,
+      "dto": "com.cazka.core.tap.api.dto.TapEventRequest",
+      "validationRules": {
+        "deviceId": "UUID, optional in payload (populated from topic); must match topic if provided",
+        "cardUidHash": "String, required (@NotBlank), max 128 chars (SHA-256 hash; never raw UID)",
+        "idempotencyKey": "String, required (@NotBlank), max 100 chars (QoS 1 duplicate protection)",
+        "currentEnergyWh": "BigDecimal, optional on TAP_IN; required and >= initialMeterWh on TAP_OUT",
+        "occurredAt": "ISO-8601 UTC Instant string, optional (defaults to server UTC time)"
+      },
+      "examples": {
+        "tapInMinimal": {
+          "topic": "chargelocker/v1/up/550e8400-e29b-41d4-a716-446655440000/tap",
+          "qos": 1,
+          "retained": false,
+          "payload": {
+            "cardUidHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "idempotencyKey": "tap-in-550e8400-1764856800001"
+          }
+        },
+        "tapInWithThingNamePrefixTopic": {
+          "topic": "chargelocker/v1/up/cazka-esp32-550e8400-e29b-41d4-a716-446655440000/tap",
+          "qos": 1,
+          "retained": false,
+          "payload": {
+            "deviceId": "550e8400-e29b-41d4-a716-446655440000",
+            "cardUidHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "idempotencyKey": "tap-in-550e8400-1764856800002",
+            "currentEnergyWh": 0.00,
+            "occurredAt": "2026-12-04T14:00:00Z"
+          }
+        },
+        "tapOutWithFinalEnergyMeter": {
+          "topic": "chargelocker/v1/up/550e8400-e29b-41d4-a716-446655440000/tap",
+          "qos": 1,
+          "retained": false,
+          "payload": {
+            "deviceId": "550e8400-e29b-41d4-a716-446655440000",
+            "cardUidHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "idempotencyKey": "tap-out-550e8400-1764858600001",
+            "currentEnergyWh": 125.50,
+            "occurredAt": "2026-12-04T14:30:00Z"
+          }
+        }
+      }
+    },
+    "MQTT-02_hardwareState": {
+      "mqttId": "MQTT-02",
+      "direction": "ESP32 -> Core Service",
+      "subscriptionWildcard": "chargelocker/v1/up/+/hardware-state",
+      "topicPattern": "chargelocker/v1/up/{deviceId}/hardware-state",
+      "qos": 1,
+      "retained": true,
+      "dto": "com.cazka.core.tap.api.dto.HardwareStateEventRequest",
+      "validationRules": {
+        "deviceId": "UUID, optional in payload (populated from topic); must match topic if provided",
+        "doorState": "String, required (@NotBlank): OPEN | CLOSED",
+        "lockState": "String, required (@NotBlank): LOCKED | UNLOCKED",
+        "relayState": "String, required (@NotBlank): ON | OFF",
+        "triggerEvent": "String, optional: INITIAL_BOOT | DOOR_OPENED | DOOR_CLOSED | LOCK_CHANGED | RELAY_CHANGED",
+        "initialMeterWh": "BigDecimal, optional (captured once relay is confirmed ON after door closes)",
+        "occurredAt": "ISO-8601 UTC Instant string, optional (defaults to server UTC time)"
+      },
+      "examples": {
+        "initialBoot": {
+          "topic": "chargelocker/v1/up/550e8400-e29b-41d4-a716-446655440000/hardware-state",
+          "qos": 1,
+          "retained": true,
+          "payload": {
+            "deviceId": "550e8400-e29b-41d4-a716-446655440000",
+            "doorState": "CLOSED",
+            "lockState": "UNLOCKED",
+            "relayState": "OFF",
+            "triggerEvent": "INITIAL_BOOT",
+            "occurredAt": "2026-12-04T13:55:00Z"
+          }
+        },
+        "doorOpenedAfterStartSession": {
+          "topic": "chargelocker/v1/up/550e8400-e29b-41d4-a716-446655440000/hardware-state",
+          "qos": 1,
+          "retained": true,
+          "payload": {
+            "deviceId": "550e8400-e29b-41d4-a716-446655440000",
+            "doorState": "OPEN",
+            "lockState": "UNLOCKED",
+            "relayState": "OFF",
+            "triggerEvent": "DOOR_OPENED",
+            "occurredAt": "2026-12-04T14:00:04Z"
+          }
+        },
+        "doorClosedLocked": {
+          "topic": "chargelocker/v1/up/550e8400-e29b-41d4-a716-446655440000/hardware-state",
+          "qos": 1,
+          "retained": true,
+          "payload": {
+            "deviceId": "550e8400-e29b-41d4-a716-446655440000",
+            "doorState": "CLOSED",
+            "lockState": "LOCKED",
+            "relayState": "OFF",
+            "triggerEvent": "DOOR_CLOSED",
+            "occurredAt": "2026-12-04T14:00:12Z"
+          }
+        },
+        "relayTurnedOnWithInitialMeterBaseline": {
+          "topic": "chargelocker/v1/up/550e8400-e29b-41d4-a716-446655440000/hardware-state",
+          "qos": 1,
+          "retained": true,
+          "payload": {
+            "deviceId": "550e8400-e29b-41d4-a716-446655440000",
+            "doorState": "CLOSED",
+            "lockState": "LOCKED",
+            "relayState": "ON",
+            "triggerEvent": "RELAY_CHANGED",
+            "initialMeterWh": 100.00,
+            "occurredAt": "2026-12-04T14:00:15Z"
+          }
+        },
+        "lockUnlockedAfterStopSession": {
+          "topic": "chargelocker/v1/up/550e8400-e29b-41d4-a716-446655440000/hardware-state",
+          "qos": 1,
+          "retained": true,
+          "payload": {
+            "deviceId": "550e8400-e29b-41d4-a716-446655440000",
+            "doorState": "CLOSED",
+            "lockState": "UNLOCKED",
+            "relayState": "OFF",
+            "triggerEvent": "LOCK_CHANGED",
+            "occurredAt": "2026-12-04T14:30:02Z"
+          }
+        }
+      }
+    },
+    "MQTT-03_telemetry": {
+      "mqttId": "MQTT-03",
+      "direction": "ESP32 -> Core Service",
+      "subscriptionWildcard": "chargelocker/v1/up/+/telemetry",
+      "topicPattern": "chargelocker/v1/up/{deviceId}/telemetry",
+      "qos": 0,
+      "retained": false,
+      "dto": "com.cazka.core.tap.api.dto.TelemetryEventRequest",
+      "validationRules": {
+        "deviceId": "UUID, optional in payload (populated from topic); must match topic if provided",
+        "sessionId": "UUID, optional (active charging session ID when charging)",
+        "voltageV": "BigDecimal, required (@NotNull, >= 0.00)",
+        "currentA": "BigDecimal, required (@NotNull, >= 0.000)",
+        "powerW": "BigDecimal, required (@NotNull, >= 0.00)",
+        "energyWh": "BigDecimal, required (@NotNull, >= 0.00)",
+        "readingType": "String, optional (defaults to PERIODIC)",
+        "recordedAt": "ISO-8601 UTC Instant string, optional (defaults to server UTC time)"
+      },
+      "examples": {
+        "periodicChargingTelemetry": {
+          "topic": "chargelocker/v1/up/550e8400-e29b-41d4-a716-446655440000/telemetry",
+          "qos": 0,
+          "retained": false,
+          "payload": {
+            "deviceId": "550e8400-e29b-41d4-a716-446655440000",
+            "sessionId": "81975c35-3915-48a3-bd0b-33dc06501458",
+            "voltageV": 220.50,
+            "currentA": 1.250,
+            "powerW": 275.63,
+            "energyWh": 105.40,
+            "readingType": "PERIODIC",
+            "recordedAt": "2026-12-04T14:05:00Z"
+          }
+        },
+        "minimalPeriodicTelemetryDefaultsApplied": {
+          "topic": "chargelocker/v1/up/550e8400-e29b-41d4-a716-446655440000/telemetry",
+          "qos": 0,
+          "retained": false,
+          "payload": {
+            "voltageV": 221.10,
+            "currentA": 0.000,
+            "powerW": 0.00,
+            "energyWh": 125.50
+          }
+        }
+      }
+    }
+  },
+  "publisherTopics": {
+    "MQTT-04_command": {
+      "mqttId": "MQTT-04",
+      "direction": "Core Service -> ESP32",
+      "topicPattern": "chargelocker/v1/down/{deviceId}/command",
+      "qos": 1,
+      "retained": false,
+      "schema": {
+        "commandId": "String (format: cmd-<8-hex-chars>)",
+        "deviceId": "UUID string",
+        "action": "CommandAction enum: START_SESSION | STOP_SESSION | ADMIN_UNLOCK | SET_OUT_OF_SERVICE | SET_ACTIVE",
+        "timestamp": "ISO-8601 UTC Instant string",
+        "metadata": "Object (optional; omitted when empty)"
+      },
+      "examples": {
+        "startSession": {
+          "trigger": "Tap In orchestration succeeded (MQTT-01)",
+          "topic": "chargelocker/v1/down/550e8400-e29b-41d4-a716-446655440000/command",
+          "qos": 1,
+          "retained": false,
+          "payload": {
+            "commandId": "cmd-102d7a21",
+            "deviceId": "550e8400-e29b-41d4-a716-446655440000",
+            "action": "START_SESSION",
+            "timestamp": "2026-12-04T14:00:01Z",
+            "metadata": {
+              "sessionId": "81975c35-3915-48a3-bd0b-33dc06501458",
+              "lockerId": "319117bb-d1c2-409a-a8db-43af09f3f44f"
+            }
+          }
+        },
+        "stopSession": {
+          "trigger": "Tap Out charge & session completion succeeded (MQTT-01)",
+          "topic": "chargelocker/v1/down/550e8400-e29b-41d4-a716-446655440000/command",
+          "qos": 1,
+          "retained": false,
+          "payload": {
+            "commandId": "cmd-84be31f0",
+            "deviceId": "550e8400-e29b-41d4-a716-446655440000",
+            "action": "STOP_SESSION",
+            "timestamp": "2026-12-04T14:30:01Z",
+            "metadata": {
+              "sessionId": "81975c35-3915-48a3-bd0b-33dc06501458",
+              "lockerId": "319117bb-d1c2-409a-a8db-43af09f3f44f"
+            }
+          }
+        },
+        "adminUnlock": {
+          "trigger": "POST /api/v1/lockers/{lockerId}/manual-unlock (API-CORE-01)",
+          "topic": "chargelocker/v1/down/550e8400-e29b-41d4-a716-446655440000/command",
+          "qos": 1,
+          "retained": false,
+          "payload": {
+            "commandId": "cmd-9a8b7c6d",
+            "deviceId": "550e8400-e29b-41d4-a716-446655440000",
+            "action": "ADMIN_UNLOCK",
+            "timestamp": "2026-12-04T14:12:00Z",
+            "metadata": {
+              "lockerId": "319117bb-d1c2-409a-a8db-43af09f3f44f",
+              "actorUserId": "11111111-2222-3333-4444-555555555555"
+            }
+          }
+        },
+        "setOutOfService": {
+          "trigger": "PATCH /api/v1/lockers/{lockerId}/service-status with status=OUT_OF_SERVICE (API-CORE-02)",
+          "topic": "chargelocker/v1/down/550e8400-e29b-41d4-a716-446655440000/command",
+          "qos": 1,
+          "retained": false,
+          "payload": {
+            "commandId": "cmd-4f3e2d1c",
+            "deviceId": "550e8400-e29b-41d4-a716-446655440000",
+            "action": "SET_OUT_OF_SERVICE",
+            "timestamp": "2026-12-04T14:15:00Z",
+            "metadata": {
+              "lockerId": "319117bb-d1c2-409a-a8db-43af09f3f44f"
+            }
+          }
+        },
+        "setActive": {
+          "trigger": "PATCH /api/v1/lockers/{lockerId}/service-status with status=ACTIVE (API-CORE-02)",
+          "topic": "chargelocker/v1/down/550e8400-e29b-41d4-a716-446655440000/command",
+          "qos": 1,
+          "retained": false,
+          "payload": {
+            "commandId": "cmd-7c6b5a49",
+            "deviceId": "550e8400-e29b-41d4-a716-446655440000",
+            "action": "SET_ACTIVE",
+            "timestamp": "2026-12-04T14:20:00Z",
+            "metadata": {
+              "lockerId": "319117bb-d1c2-409a-a8db-43af09f3f44f"
+            }
+          }
+        }
+      }
+    },
+    "MQTT-05_display": {
+      "mqttId": "MQTT-05",
+      "direction": "Core Service -> ESP32",
+      "topicPattern": "chargelocker/v1/down/{deviceId}/display",
+      "qos": 1,
+      "retained": true,
+      "schema": {
+        "deviceId": "UUID string",
+        "screenType": "DisplayScreenType enum: IDLE_AVAILABLE | CHARGING_IN_PROGRESS | TAP_OUT_SUMMARY | ERROR_MESSAGE | OUT_OF_SERVICE",
+        "title": "String (screen header text)",
+        "message": "String (screen body text)",
+        "timestamp": "ISO-8601 UTC Instant string",
+        "data": "Object (optional; omitted when empty)"
+      },
+      "examples": {
+        "chargingInProgressTapInSuccess": {
+          "trigger": "Tap In succeeded (MQTT-01)",
+          "topic": "chargelocker/v1/down/550e8400-e29b-41d4-a716-446655440000/display",
+          "qos": 1,
+          "retained": true,
+          "payload": {
+            "deviceId": "550e8400-e29b-41d4-a716-446655440000",
+            "screenType": "CHARGING_IN_PROGRESS",
+            "title": "Silakan Masukkan Perangkat",
+            "message": "Tutup pintu loker untuk memulai pengisian.",
+            "timestamp": "2026-12-04T14:00:01Z",
+            "data": {
+              "sessionId": "81975c35-3915-48a3-bd0b-33dc06501458"
+            }
+          }
+        },
+        "tapOutSummaryReceipt": {
+          "trigger": "Tap Out payment & completion succeeded (MQTT-01)",
+          "topic": "chargelocker/v1/down/550e8400-e29b-41d4-a716-446655440000/display",
+          "qos": 1,
+          "retained": true,
+          "payload": {
+            "deviceId": "550e8400-e29b-41d4-a716-446655440000",
+            "screenType": "TAP_OUT_SUMMARY",
+            "title": "Terima Kasih",
+            "message": "Total: Rp5210 | Sisa saldo: Rp24790",
+            "timestamp": "2026-12-04T14:30:01Z",
+            "data": {
+              "sessionId": "81975c35-3915-48a3-bd0b-33dc06501458",
+              "durationSeconds": 1740,
+              "totalEnergyWh": 15.50,
+              "baseCostRp": 2000,
+              "rentalCostRp": 2900,
+              "energyCostRp": 310,
+              "totalCostRp": 5210,
+              "remainingBalanceRp": 24790
+            }
+          }
+        },
+        "errorTapOutInsufficientBalance": {
+          "trigger": "Tap Out card charge rejected (REJECTED_LOW_BALANCE); session remains ACTIVE and locked",
+          "topic": "chargelocker/v1/down/550e8400-e29b-41d4-a716-446655440000/display",
+          "qos": 1,
+          "retained": true,
+          "payload": {
+            "deviceId": "550e8400-e29b-41d4-a716-446655440000",
+            "screenType": "ERROR_MESSAGE",
+            "title": "Saldo Tidak Cukup",
+            "message": "Saldo tidak mencukupi untuk menyelesaikan sesi",
+            "timestamp": "2026-12-04T14:30:01Z",
+            "data": {
+              "requiredAmountRp": 12000,
+              "shortfallAmountRp": 9000
+            }
+          }
+        },
+        "errorLockerOutOfService": {
+          "trigger": "Tap rejected because locker is OUT_OF_SERVICE (device not REVOKED)",
+          "topic": "chargelocker/v1/down/550e8400-e29b-41d4-a716-446655440000/display",
+          "qos": 1,
+          "retained": true,
+          "payload": {
+            "deviceId": "550e8400-e29b-41d4-a716-446655440000",
+            "screenType": "ERROR_MESSAGE",
+            "title": "Loker Tidak Tersedia",
+            "message": "REJECTED_LOCKER_OOS",
+            "timestamp": "2026-12-04T14:05:00Z"
+          }
+        },
+        "errorSessionContextRejected": {
+          "trigger": "Tap rejected by Session context (e.g., REJECTED_NOT_OWNER, REJECTED_HAS_ACTIVE_SESSION, REJECTED_LOCKER_OCCUPIED)",
+          "topic": "chargelocker/v1/down/550e8400-e29b-41d4-a716-446655440000/display",
+          "qos": 1,
+          "retained": true,
+          "payload": {
+            "deviceId": "550e8400-e29b-41d4-a716-446655440000",
+            "screenType": "ERROR_MESSAGE",
+            "title": "Tap Ditolak",
+            "message": "REJECTED_NOT_OWNER",
+            "timestamp": "2026-12-04T14:10:00Z"
+          }
+        },
+        "errorCardVerificationRejected": {
+          "trigger": "Tap In card verification rejected (e.g., REJECTED_UNREGISTERED_CARD, REJECTED_CARD_BLOCKED, REJECTED_LOW_BALANCE, REJECTED_DEBOUNCE_TAP)",
+          "topic": "chargelocker/v1/down/550e8400-e29b-41d4-a716-446655440000/display",
+          "qos": 1,
+          "retained": true,
+          "payload": {
+            "deviceId": "550e8400-e29b-41d4-a716-446655440000",
+            "screenType": "ERROR_MESSAGE",
+            "title": "Kartu Ditolak",
+            "message": "Saldo kartu di bawah batas minimum untuk memulai sesi",
+            "timestamp": "2026-12-04T14:01:00Z"
+          }
+        },
+        "errorTariffUnavailable": {
+          "trigger": "Active tariff missing or Billing Service unavailable during Tap In",
+          "topic": "chargelocker/v1/down/550e8400-e29b-41d4-a716-446655440000/display",
+          "qos": 1,
+          "retained": true,
+          "payload": {
+            "deviceId": "550e8400-e29b-41d4-a716-446655440000",
+            "screenType": "ERROR_MESSAGE",
+            "title": "Layanan Tidak Tersedia",
+            "message": "Konfigurasi tarif belum tersedia",
+            "timestamp": "2026-12-04T14:01:00Z"
+          }
+        },
+        "errorInvalidEnergyMeter": {
+          "trigger": "Tap Out initialMeterWh missing, currentEnergyWh missing, or finalMeterWh < initialMeterWh",
+          "topic": "chargelocker/v1/down/550e8400-e29b-41d4-a716-446655440000/display",
+          "qos": 1,
+          "retained": true,
+          "payload": {
+            "deviceId": "550e8400-e29b-41d4-a716-446655440000",
+            "screenType": "ERROR_MESSAGE",
+            "title": "Pemeriksaan Diperlukan",
+            "message": "Hubungi petugas loker.",
+            "timestamp": "2026-12-04T14:30:01Z"
+          }
+        },
+        "idleAvailableAfterManualUnlock": {
+          "trigger": "Manual unlock sent (API-CORE-01)",
+          "topic": "chargelocker/v1/down/550e8400-e29b-41d4-a716-446655440000/display",
+          "qos": 1,
+          "retained": true,
+          "payload": {
+            "deviceId": "550e8400-e29b-41d4-a716-446655440000",
+            "screenType": "IDLE_AVAILABLE",
+            "title": "Loker Dibuka Petugas",
+            "message": "Silakan ambil perangkat Anda.",
+            "timestamp": "2026-12-04T14:12:00Z",
+            "data": {
+              "commandId": "cmd-9a8b7c6d"
+            }
+          }
+        },
+        "idleAvailableAfterSetActive": {
+          "trigger": "Locker restored to ACTIVE (API-CORE-02)",
+          "topic": "chargelocker/v1/down/550e8400-e29b-41d4-a716-446655440000/display",
+          "qos": 1,
+          "retained": true,
+          "payload": {
+            "deviceId": "550e8400-e29b-41d4-a716-446655440000",
+            "screenType": "IDLE_AVAILABLE",
+            "title": "Loker Tersedia",
+            "message": "Tap kartu untuk memulai pengisian.",
+            "timestamp": "2026-12-04T14:20:00Z"
+          }
+        },
+        "outOfService": {
+          "trigger": "Locker set to OUT_OF_SERVICE (API-CORE-02)",
+          "topic": "chargelocker/v1/down/550e8400-e29b-41d4-a716-446655440000/display",
+          "qos": 1,
+          "retained": true,
+          "payload": {
+            "deviceId": "550e8400-e29b-41d4-a716-446655440000",
+            "screenType": "OUT_OF_SERVICE",
+            "title": "Out of Service",
+            "message": "Kabel colokan dalam loker sedang diperbaiki teknisi.",
+            "timestamp": "2026-12-04T14:15:00Z"
+          }
+        }
+      }
+    }
+  }
+}

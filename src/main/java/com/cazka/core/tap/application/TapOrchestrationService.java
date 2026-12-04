@@ -24,15 +24,17 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.slf4j.MDC;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 
+@Slf4j
 @Service
+@RequiredArgsConstructor
 public class TapOrchestrationService {
 
-    private static final Logger log = LoggerFactory.getLogger(TapOrchestrationService.class);
     private static final int MAX_IDEMPOTENCY_CACHE_SIZE = 10_000;
 
     private final RegistryPort registryPort;
@@ -46,25 +48,7 @@ public class TapOrchestrationService {
 
     private final ConcurrentHashMap<String, TapEventOutcomeResponse> processedTaps =
             new ConcurrentHashMap<>();
-
-    public TapOrchestrationService(
-            RegistryPort registryPort,
-            SessionPort sessionPort,
-            BillingPort billingPort,
-            CardPort cardPort,
-            TelemetryPort telemetryPort,
-            AnalyticsPort analyticsPort,
-            DeviceMessagingPort deviceMessagingPort,
-            Clock clock) {
-        this.registryPort = registryPort;
-        this.sessionPort = sessionPort;
-        this.billingPort = billingPort;
-        this.cardPort = cardPort;
-        this.telemetryPort = telemetryPort;
-        this.analyticsPort = analyticsPort;
-        this.deviceMessagingPort = deviceMessagingPort;
-        this.clock = clock;
-    }
+    private final ConcurrentHashMap<String, Object> inFlightTapLocks = new ConcurrentHashMap<>();
 
     public TapEventOutcomeResponse processTap(TapEventRequest request) {
         String idempotencyKey = request.getIdempotencyKey().trim();
@@ -77,57 +61,123 @@ public class TapOrchestrationService {
             return cached.asDuplicate();
         }
 
-        TapEventOutcomeResponse outcome = executeTapFlow(request, idempotencyKey);
-        if (processedTaps.size() >= MAX_IDEMPOTENCY_CACHE_SIZE) {
-            processedTaps.clear();
+        Object keyLock = inFlightTapLocks.computeIfAbsent(idempotencyKey, _ -> new Object());
+        try {
+            synchronized (keyLock) {
+                TapEventOutcomeResponse doubleChecked = processedTaps.get(idempotencyKey);
+                if (doubleChecked != null) {
+                    log.info(
+                            "Concurrent duplicate MQTT-01 tap ignored: deviceId={}, idempotencyKey={}",
+                            request.getDeviceId(),
+                            SensitiveDataMasker.mask(idempotencyKey));
+                    return doubleChecked.asDuplicate();
+                }
+
+                TapEventOutcomeResponse outcome = executeTapFlow(request, idempotencyKey);
+                if (processedTaps.size() >= MAX_IDEMPOTENCY_CACHE_SIZE) {
+                    processedTaps.clear();
+                }
+                processedTaps.put(idempotencyKey, outcome);
+                return outcome;
+            }
+        } finally {
+            inFlightTapLocks.remove(idempotencyKey, keyLock);
         }
-        processedTaps.put(idempotencyKey, outcome);
-        return outcome;
     }
 
     public void processHardwareState(HardwareStateEventRequest request) {
+        log.info(
+                "Processing MQTT-02 hardware state: deviceId={}, doorState={}, lockState={}, relayState={}, triggerEvent={}, initialMeterWh={}",
+                request.getDeviceId(),
+                request.getDoorState(),
+                request.getLockState(),
+                request.getRelayState(),
+                request.getTriggerEvent(),
+                request.getInitialMeterWh());
+
         RegistryPort.DeviceContextDto deviceCtx =
                 registryPort
                         .resolveDeviceContext(request.getDeviceId())
-                        .orElseThrow(() ->
-                                new CoreException(
-                                        "ERR_UNKNOWN_DEVICE",
-                                        "Perangkat tidak terdaftar di Device Registry",
-                                        HttpStatus.NOT_FOUND));
+                        .orElseThrow(() -> {
+                            log.warn(
+                                    "Rejected hardware state from unknown device: deviceId={}",
+                                    request.getDeviceId());
+                            return new CoreException(
+                                    "ERR_UNKNOWN_DEVICE",
+                                    "Perangkat tidak terdaftar di Device Registry",
+                                    HttpStatus.NOT_FOUND);
+                        });
 
         if ("REVOKED".equalsIgnoreCase(deviceCtx.getDeviceStatus())) {
+            log.warn(
+                    "Rejected hardware state from REVOKED device: deviceId={}, lockerId={}",
+                    deviceCtx.getDeviceId(),
+                    deviceCtx.getLockerId());
             throw new CoreException(
                     "ERR_DEVICE_REVOKED",
                     "Perangkat berstatus REVOKED tidak dapat mengirim hardware state",
                     HttpStatus.FORBIDDEN);
         }
 
-        SessionPort.HardwareEventCommand cmd = new SessionPort.HardwareEventCommand();
-        cmd.setDeviceId(deviceCtx.getDeviceId());
-        cmd.setLockerId(deviceCtx.getLockerId());
-        cmd.setStationId(deviceCtx.getStationId());
-        cmd.setDoorState(request.getDoorState());
-        cmd.setLockState(request.getLockState());
-        cmd.setRelayState(request.getRelayState());
-        cmd.setInitialMeterWh(request.getInitialMeterWh());
-        cmd.setOccurredAt(
-                request.getOccurredAt() != null ? request.getOccurredAt() : clock.instant());
-        sessionPort.recordHardwareEvent(cmd);
+        String previousLockerId = MDC.get("lockerId");
+        String previousStationId = MDC.get("stationId");
+        putIfPresent("lockerId", deviceCtx.getLockerId());
+        putIfPresent("stationId", deviceCtx.getStationId());
+        try {
+            SessionPort.HardwareEventCommand cmd =
+                    SessionPort.HardwareEventCommand.builder()
+                            .deviceId(deviceCtx.getDeviceId())
+                            .lockerId(deviceCtx.getLockerId())
+                            .stationId(deviceCtx.getStationId())
+                            .doorState(request.getDoorState())
+                            .lockState(request.getLockState())
+                            .relayState(request.getRelayState())
+                            .initialMeterWh(request.getInitialMeterWh())
+                            .occurredAt(
+                                    request.getOccurredAt() != null
+                                            ? request.getOccurredAt()
+                                            : clock.instant())
+                            .build();
+            sessionPort.recordHardwareEvent(cmd);
+            log.info(
+                    "Forwarded hardware state to Session Service: deviceId={}, lockerId={}, stationId={}, doorState={}, lockState={}, relayState={}",
+                    deviceCtx.getDeviceId(),
+                    deviceCtx.getLockerId(),
+                    deviceCtx.getStationId(),
+                    request.getDoorState(),
+                    request.getLockState(),
+                    request.getRelayState());
+        } finally {
+            restoreMdc("lockerId", previousLockerId);
+            restoreMdc("stationId", previousStationId);
+        }
     }
 
     public void processTelemetry(TelemetryEventRequest request) {
-        TelemetryPort.TelemetryIngestCommand cmd = new TelemetryPort.TelemetryIngestCommand();
-        cmd.setDeviceId(request.getDeviceId());
-        cmd.setSessionId(request.getSessionId());
-        cmd.setVoltageV(request.getVoltageV());
-        cmd.setCurrentA(request.getCurrentA());
-        cmd.setPowerW(request.getPowerW());
-        cmd.setEnergyWh(request.getEnergyWh());
-        cmd.setReadingType(
-                request.getReadingType() != null ? request.getReadingType() : "PERIODIC");
-        cmd.setRecordedAt(
-                request.getRecordedAt() != null ? request.getRecordedAt() : clock.instant());
+        String readingType =
+                request.getReadingType() != null ? request.getReadingType() : "PERIODIC";
+        TelemetryPort.TelemetryIngestCommand cmd =
+                TelemetryPort.TelemetryIngestCommand.builder()
+                        .deviceId(request.getDeviceId())
+                        .sessionId(request.getSessionId())
+                        .voltageV(request.getVoltageV())
+                        .currentA(request.getCurrentA())
+                        .powerW(request.getPowerW())
+                        .energyWh(request.getEnergyWh())
+                        .readingType(readingType)
+                        .recordedAt(
+                                request.getRecordedAt() != null
+                                        ? request.getRecordedAt()
+                                        : clock.instant())
+                        .build();
         telemetryPort.ingest(cmd);
+        log.debug(
+                "Forwarded MQTT-03 telemetry to Telemetry Service: deviceId={}, sessionId={}, powerW={}, energyWh={}, readingType={}",
+                request.getDeviceId(),
+                request.getSessionId(),
+                request.getPowerW(),
+                request.getEnergyWh(),
+                readingType);
     }
 
     private TapEventOutcomeResponse executeTapFlow(TapEventRequest request, String idempotencyKey) {
@@ -140,85 +190,97 @@ public class TapOrchestrationService {
         Optional<RegistryPort.DeviceContextDto> deviceCtxOpt =
                 registryPort.resolveDeviceContext(request.getDeviceId());
         if (deviceCtxOpt.isEmpty()) {
-            return new TapEventOutcomeResponse(
-                    false,
-                    false,
-                    null,
-                    "ERR_UNKNOWN_DEVICE",
-                    "Perangkat tidak dikenal pada Device Registry",
-                    null,
-                    null,
-                    null,
-                    null,
-                    null);
+            log.warn("Rejected tap from unknown device: deviceId={}", request.getDeviceId());
+            return TapEventOutcomeResponse.builder()
+                    .accepted(false)
+                    .duplicate(false)
+                    .resultCode("ERR_UNKNOWN_DEVICE")
+                    .message("Perangkat tidak dikenal pada Device Registry")
+                    .build();
         }
 
         RegistryPort.DeviceContextDto deviceCtx = deviceCtxOpt.get();
-        if (!deviceCtx.isAllowedToTransact()) {
-            String rejection =
-                    deviceCtx.getRejectionCode() != null
-                            ? deviceCtx.getRejectionCode()
-                            : "REJECTED_DEVICE_REVOKED";
-            if (!"REVOKED".equalsIgnoreCase(deviceCtx.getDeviceStatus())) {
+        String previousLockerId = MDC.get("lockerId");
+        String previousStationId = MDC.get("stationId");
+        putIfPresent("lockerId", deviceCtx.getLockerId());
+        putIfPresent("stationId", deviceCtx.getStationId());
+        try {
+            if (!deviceCtx.isAllowedToTransact()) {
+                String rejection =
+                        deviceCtx.getRejectionCode() != null
+                                ? deviceCtx.getRejectionCode()
+                                : "REJECTED_DEVICE_REVOKED";
+                log.warn(
+                        "Rejected tap because device/locker is not allowed to transact: deviceId={}, lockerId={}, deviceStatus={}, lockerStatus={}, rejectionCode={}",
+                        deviceCtx.getDeviceId(),
+                        deviceCtx.getLockerId(),
+                        deviceCtx.getDeviceStatus(),
+                        deviceCtx.getLockerStatus(),
+                        rejection);
+                if (!"REVOKED".equalsIgnoreCase(deviceCtx.getDeviceStatus())) {
+                    recordTapSafe(
+                            deviceCtx,
+                            request.getCardUidHash(),
+                            null,
+                            TapType.TAP_IN.name(),
+                            rejection,
+                            "Perangkat atau loker tidak diizinkan bertransaksi",
+                            idempotencyKey);
+                    sendErrorDisplaySafe(
+                            deviceCtx.getDeviceId(), "Loker Tidak Tersedia", rejection);
+                }
+                return TapEventOutcomeResponse.builder()
+                        .accepted(false)
+                        .duplicate(false)
+                        .resultCode(rejection)
+                        .message("Perangkat atau loker tidak diizinkan bertransaksi")
+                        .build();
+            }
+
+            SessionPort.SessionContextDto sessionCtx =
+                    sessionPort.checkContext(
+                            request.getCardUidHash(), null, deviceCtx.getLockerId());
+            String action = sessionCtx.getDeterminedAction();
+            log.info(
+                    "Classified tap from Session context: deviceId={}, lockerId={}, determinedAction={}, canProceed={}, rejectionCode={}",
+                    deviceCtx.getDeviceId(),
+                    deviceCtx.getLockerId(),
+                    action,
+                    sessionCtx.isCanProceed(),
+                    sessionCtx.getRejectionCode());
+
+            if (!sessionCtx.isCanProceed()) {
+                String rejection =
+                        sessionCtx.getRejectionCode() != null
+                                ? sessionCtx.getRejectionCode()
+                                : "REJECTED_LOCKER_OCCUPIED";
+                String tapType = action != null ? action : TapType.TAP_IN.name();
                 recordTapSafe(
                         deviceCtx,
                         request.getCardUidHash(),
                         null,
-                        TapType.TAP_IN.name(),
+                        tapType,
                         rejection,
-                        "Perangkat atau loker tidak diizinkan bertransaksi",
+                        "Tap ditolak berdasarkan konteks sesi",
                         idempotencyKey);
-                sendErrorDisplaySafe(deviceCtx.getDeviceId(), "Loker Tidak Tersedia", rejection);
+                sendErrorDisplaySafe(deviceCtx.getDeviceId(), "Tap Ditolak", rejection);
+                return TapEventOutcomeResponse.builder()
+                        .accepted(false)
+                        .duplicate(false)
+                        .tapType(tapType)
+                        .resultCode(rejection)
+                        .message("Tap ditolak berdasarkan konteks sesi")
+                        .build();
             }
-            return new TapEventOutcomeResponse(
-                    false,
-                    false,
-                    null,
-                    rejection,
-                    "Perangkat atau loker tidak diizinkan bertransaksi",
-                    null,
-                    null,
-                    null,
-                    null,
-                    null);
-        }
 
-        SessionPort.SessionContextDto sessionCtx =
-                sessionPort.checkContext(request.getCardUidHash(), null, deviceCtx.getLockerId());
-        String action = sessionCtx.getDeterminedAction();
-
-        if (!sessionCtx.isCanProceed()) {
-            String rejection =
-                    sessionCtx.getRejectionCode() != null
-                            ? sessionCtx.getRejectionCode()
-                            : "REJECTED_LOCKER_OCCUPIED";
-            String tapType = action != null ? action : TapType.TAP_IN.name();
-            recordTapSafe(
-                    deviceCtx,
-                    request.getCardUidHash(),
-                    null,
-                    tapType,
-                    rejection,
-                    "Tap ditolak berdasarkan konteks sesi",
-                    idempotencyKey);
-            sendErrorDisplaySafe(deviceCtx.getDeviceId(), "Tap Ditolak", rejection);
-            return new TapEventOutcomeResponse(
-                    false,
-                    false,
-                    tapType,
-                    rejection,
-                    "Tap ditolak berdasarkan konteks sesi",
-                    null,
-                    null,
-                    null,
-                    null,
-                    null);
+            if (TapType.TAP_OUT.name().equalsIgnoreCase(action)) {
+                return handleTapOut(request, idempotencyKey, deviceCtx, sessionCtx);
+            }
+            return handleTapIn(request, idempotencyKey, deviceCtx);
+        } finally {
+            restoreMdc("lockerId", previousLockerId);
+            restoreMdc("stationId", previousStationId);
         }
-
-        if (TapType.TAP_OUT.name().equalsIgnoreCase(action)) {
-            return handleTapOut(request, idempotencyKey, deviceCtx, sessionCtx);
-        }
-        return handleTapIn(request, idempotencyKey, deviceCtx);
     }
 
     private TapEventOutcomeResponse handleTapIn(
@@ -229,21 +291,22 @@ public class TapOrchestrationService {
         try {
             tariff = billingPort.getActiveTariff();
         } catch (CoreException ex) {
+            log.error(
+                    "Active tariff unavailable during Tap In: deviceId={}, lockerId={}, errorCode={}",
+                    deviceCtx.getDeviceId(),
+                    deviceCtx.getLockerId(),
+                    ex.getErrorCode());
             sendErrorDisplaySafe(
                     deviceCtx.getDeviceId(),
                     "Layanan Tidak Tersedia",
                     "Konfigurasi tarif belum tersedia");
-            return new TapEventOutcomeResponse(
-                    false,
-                    false,
-                    TapType.TAP_IN.name(),
-                    "ERR_TARIFF_UNAVAILABLE",
-                    "Tarif aktif tidak tersedia",
-                    null,
-                    null,
-                    null,
-                    null,
-                    null);
+            return TapEventOutcomeResponse.builder()
+                    .accepted(false)
+                    .duplicate(false)
+                    .tapType(TapType.TAP_IN.name())
+                    .resultCode("ERR_TARIFF_UNAVAILABLE")
+                    .message("Tarif aktif tidak tersedia")
+                    .build();
         }
 
         CardPort.VerifyCardResultDto verify =
@@ -255,6 +318,13 @@ public class TapOrchestrationService {
                             : "REJECTED_UNREGISTERED_CARD";
             String msg =
                     verify.getMessage() != null ? verify.getMessage() : "Verifikasi kartu ditolak";
+            log.warn(
+                    "Tap In card verification rejected: deviceId={}, lockerId={}, cardId={}, cardUidHash={}, rejectionCode={}",
+                    deviceCtx.getDeviceId(),
+                    deviceCtx.getLockerId(),
+                    verify.getCardId(),
+                    SensitiveDataMasker.mask(request.getCardUidHash()),
+                    rejection);
             recordTapSafe(
                     deviceCtx,
                     request.getCardUidHash(),
@@ -264,64 +334,76 @@ public class TapOrchestrationService {
                     msg,
                     idempotencyKey);
             sendErrorDisplaySafe(deviceCtx.getDeviceId(), "Kartu Ditolak", msg);
-            return new TapEventOutcomeResponse(
-                    false,
-                    false,
-                    TapType.TAP_IN.name(),
-                    rejection,
-                    msg,
-                    null,
-                    null,
-                    null,
-                    verify.getCurrentBalance(),
-                    null);
+            return TapEventOutcomeResponse.builder()
+                    .accepted(false)
+                    .duplicate(false)
+                    .tapType(TapType.TAP_IN.name())
+                    .resultCode(rejection)
+                    .message(msg)
+                    .remainingBalanceRp(verify.getCurrentBalance())
+                    .build();
         }
 
-        SessionPort.StartSessionCommand startCmd = new SessionPort.StartSessionCommand();
-        startCmd.setCardId(verify.getCardId());
-        startCmd.setCardUidHash(request.getCardUidHash());
-        startCmd.setStationId(deviceCtx.getStationId());
-        startCmd.setLockerId(deviceCtx.getLockerId());
-        startCmd.setDeviceId(deviceCtx.getDeviceId());
-        startCmd.setTariffId(tariff.getId());
-        startCmd.setIdempotencyKey(idempotencyKey);
+        SessionPort.StartSessionCommand startCmd =
+                SessionPort.StartSessionCommand.builder()
+                        .cardId(verify.getCardId())
+                        .cardUidHash(request.getCardUidHash())
+                        .stationId(deviceCtx.getStationId())
+                        .lockerId(deviceCtx.getLockerId())
+                        .deviceId(deviceCtx.getDeviceId())
+                        .tariffId(tariff.getId())
+                        .idempotencyKey(idempotencyKey)
+                        .build();
 
         SessionPort.StartSessionResultDto started = sessionPort.startSession(startCmd);
 
-        recordTapSafe(
-                deviceCtx,
-                request.getCardUidHash(),
-                verify.getCardId(),
-                TapType.TAP_IN.name(),
-                "SUCCESS",
-                "Sesi pengisian berhasil dimulai",
-                idempotencyKey);
+        String previousSessionId = MDC.get("sessionId");
+        putIfPresent("sessionId", started.getSessionId());
+        try {
+            recordTapSafe(
+                    deviceCtx,
+                    request.getCardUidHash(),
+                    verify.getCardId(),
+                    TapType.TAP_IN.name(),
+                    "SUCCESS",
+                    "Sesi pengisian berhasil dimulai",
+                    idempotencyKey);
 
-        String commandId =
-                deviceMessagingPort.publishCommand(
-                        deviceCtx.getDeviceId(),
-                        CommandAction.START_SESSION,
-                        Map.of(
-                                "sessionId", started.getSessionId().toString(),
-                                "lockerId", deviceCtx.getLockerId().toString()));
-        deviceMessagingPort.publishDisplay(
-                deviceCtx.getDeviceId(),
-                DisplayScreenType.CHARGING_IN_PROGRESS,
-                "Silakan Masukkan Perangkat",
-                "Tutup pintu loker untuk memulai pengisian.",
-                Map.of("sessionId", started.getSessionId().toString()));
+            String commandId =
+                    deviceMessagingPort.publishCommand(
+                            deviceCtx.getDeviceId(),
+                            CommandAction.START_SESSION,
+                            Map.of(
+                                    "sessionId", started.getSessionId().toString(),
+                                    "lockerId", deviceCtx.getLockerId().toString()));
+            deviceMessagingPort.publishDisplay(
+                    deviceCtx.getDeviceId(),
+                    DisplayScreenType.CHARGING_IN_PROGRESS,
+                    "Silakan Masukkan Perangkat",
+                    "Tutup pintu loker untuk memulai pengisian.",
+                    Map.of("sessionId", started.getSessionId().toString()));
 
-        return new TapEventOutcomeResponse(
-                true,
-                false,
-                TapType.TAP_IN.name(),
-                "SUCCESS",
-                "Sesi pengisian berhasil dimulai",
-                started.getSessionId(),
-                commandId,
-                null,
-                verify.getCurrentBalance(),
-                null);
+            log.info(
+                    "Tap In orchestration succeeded: deviceId={}, lockerId={}, sessionId={}, tariffId={}, commandId={}",
+                    deviceCtx.getDeviceId(),
+                    deviceCtx.getLockerId(),
+                    started.getSessionId(),
+                    tariff.getId(),
+                    commandId);
+
+            return TapEventOutcomeResponse.builder()
+                    .accepted(true)
+                    .duplicate(false)
+                    .tapType(TapType.TAP_IN.name())
+                    .resultCode("SUCCESS")
+                    .message("Sesi pengisian berhasil dimulai")
+                    .sessionId(started.getSessionId())
+                    .commandId(commandId)
+                    .remainingBalanceRp(verify.getCurrentBalance())
+                    .build();
+        } finally {
+            restoreMdc("sessionId", previousSessionId);
+        }
     }
 
     private TapEventOutcomeResponse handleTapOut(
@@ -331,183 +413,226 @@ public class TapOrchestrationService {
             SessionPort.SessionContextDto sessionCtx) {
         SessionPort.ActiveSessionDto active = sessionCtx.getActiveSession();
         if (active == null) {
-            return new TapEventOutcomeResponse(
-                    false,
-                    false,
-                    TapType.TAP_OUT.name(),
-                    "ERR_ACTIVE_SESSION_MISSING",
-                    "Konteks sesi aktif tidak ditemukan",
-                    null,
-                    null,
-                    null,
-                    null,
-                    null);
-        }
-
-        BigDecimal initialMeter = active.getInitialMeterWh();
-        BigDecimal finalMeter = request.getCurrentEnergyWh();
-        if (initialMeter == null || finalMeter == null || finalMeter.compareTo(initialMeter) < 0) {
-            String msg =
-                    "Pembacaan meter energi tidak valid; diperlukan pemeriksaan petugas sebelum penagihan";
             log.warn(
-                    "Invalid energy meter snapshot on Tap Out: sessionId={}, initialMeterWh={}, finalMeterWh={}",
-                    active.getSessionId(),
-                    initialMeter,
-                    finalMeter);
-            sendErrorDisplaySafe(
-                    deviceCtx.getDeviceId(), "Pemeriksaan Diperlukan", "Hubungi petugas loker.");
-            return new TapEventOutcomeResponse(
-                    false,
-                    false,
-                    TapType.TAP_OUT.name(),
-                    "ERR_INVALID_ENERGY_METER",
-                    msg,
-                    active.getSessionId(),
-                    null,
-                    null,
-                    null,
-                    null);
+                    "Tap Out rejected because activeSession payload is missing: deviceId={}, lockerId={}",
+                    deviceCtx.getDeviceId(),
+                    deviceCtx.getLockerId());
+            return TapEventOutcomeResponse.builder()
+                    .accepted(false)
+                    .duplicate(false)
+                    .tapType(TapType.TAP_OUT.name())
+                    .resultCode("ERR_ACTIVE_SESSION_MISSING")
+                    .message("Konteks sesi aktif tidak ditemukan")
+                    .build();
         }
 
-        Instant endTime =
-                request.getOccurredAt() != null ? request.getOccurredAt() : clock.instant();
-        Instant rentalStart =
-                active.getRentalStartedAt() != null
-                        ? active.getRentalStartedAt()
-                        : active.getStartTime();
+        String previousSessionId = MDC.get("sessionId");
+        putIfPresent("sessionId", active.getSessionId());
+        try {
+            BigDecimal initialMeter = active.getInitialMeterWh();
+            BigDecimal finalMeter = request.getCurrentEnergyWh();
+            if (initialMeter == null
+                    || finalMeter == null
+                    || finalMeter.compareTo(initialMeter) < 0) {
+                String msg =
+                        "Pembacaan meter energi tidak valid; diperlukan pemeriksaan petugas sebelum penagihan";
+                log.warn(
+                        "Invalid energy meter snapshot on Tap Out: sessionId={}, initialMeterWh={}, finalMeterWh={}",
+                        active.getSessionId(),
+                        initialMeter,
+                        finalMeter);
+                sendErrorDisplaySafe(
+                        deviceCtx.getDeviceId(),
+                        "Pemeriksaan Diperlukan",
+                        "Hubungi petugas loker.");
+                return TapEventOutcomeResponse.builder()
+                        .accepted(false)
+                        .duplicate(false)
+                        .tapType(TapType.TAP_OUT.name())
+                        .resultCode("ERR_INVALID_ENERGY_METER")
+                        .message(msg)
+                        .sessionId(active.getSessionId())
+                        .build();
+            }
 
-        BillingPort.CalculateBillCommand billCmd = new BillingPort.CalculateBillCommand();
-        billCmd.setSessionId(active.getSessionId());
-        billCmd.setTariffId(active.getTariffId());
-        billCmd.setSessionStatus("COMPLETED");
-        billCmd.setRentalStartedAt(rentalStart);
-        billCmd.setEndTime(endTime);
-        billCmd.setInitialMeterWh(initialMeter);
-        billCmd.setFinalMeterWh(finalMeter);
-        billCmd.setMeterValid(true);
+            Instant endTime =
+                    request.getOccurredAt() != null ? request.getOccurredAt() : clock.instant();
+            Instant rentalStart =
+                    active.getRentalStartedAt() != null
+                            ? active.getRentalStartedAt()
+                            : active.getStartTime();
 
-        BillingPort.BillCalculationDto bill = billingPort.calculateBill(billCmd);
+            BillingPort.CalculateBillCommand billCmd =
+                    BillingPort.CalculateBillCommand.builder()
+                            .sessionId(active.getSessionId())
+                            .tariffId(active.getTariffId())
+                            .sessionStatus("COMPLETED")
+                            .rentalStartedAt(rentalStart)
+                            .endTime(endTime)
+                            .initialMeterWh(initialMeter)
+                            .finalMeterWh(finalMeter)
+                            .meterValid(true)
+                            .build();
 
-        String chargeKey = "charge:" + active.getSessionId() + ":" + idempotencyKey;
-        CardPort.ChargeCardResultDto charge =
-                cardPort.charge(
-                        active.getCardId(),
+            BillingPort.BillCalculationDto bill = billingPort.calculateBill(billCmd);
+            log.info(
+                    "Calculated Tap Out bill: sessionId={}, tariffId={}, totalEnergyWh={}, totalCostRp={}",
+                    active.getSessionId(),
+                    active.getTariffId(),
+                    bill.getTotalEnergyWh(),
+                    bill.getTotalCostRp());
+
+            String chargeKey = "charge:" + active.getSessionId() + ":" + idempotencyKey;
+            CardPort.ChargeCardResultDto charge =
+                    cardPort.charge(
+                            active.getCardId(),
+                            active.getSessionId(),
+                            bill.getTotalCostRp(),
+                            chargeKey);
+
+            if (!charge.isPaymentSuccess()) {
+                String failureMsg =
+                        charge.getMessage() != null
+                                ? charge.getMessage()
+                                : "Saldo tidak mencukupi untuk menyelesaikan sesi";
+                log.warn(
+                        "Tap Out charge rejected due to insufficient balance: sessionId={}, requiredAmountRp={}, shortfallAmountRp={}, failureCode={}",
                         active.getSessionId(),
                         bill.getTotalCostRp(),
-                        chargeKey);
+                        charge.getShortfallAmount(),
+                        charge.getFailureCode());
+                recordTapSafe(
+                        deviceCtx,
+                        request.getCardUidHash(),
+                        active.getCardId(),
+                        TapType.TAP_OUT.name(),
+                        "REJECTED_LOW_BALANCE",
+                        failureMsg,
+                        idempotencyKey);
+                Map<String, Object> displayData = new HashMap<>();
+                displayData.put("requiredAmountRp", bill.getTotalCostRp());
+                if (charge.getShortfallAmount() != null) {
+                    displayData.put("shortfallAmountRp", charge.getShortfallAmount());
+                }
+                deviceMessagingPort.publishDisplay(
+                        deviceCtx.getDeviceId(),
+                        DisplayScreenType.ERROR_MESSAGE,
+                        "Saldo Tidak Cukup",
+                        failureMsg,
+                        displayData);
+                return TapEventOutcomeResponse.builder()
+                        .accepted(false)
+                        .duplicate(false)
+                        .tapType(TapType.TAP_OUT.name())
+                        .resultCode("REJECTED_LOW_BALANCE")
+                        .message(failureMsg)
+                        .sessionId(active.getSessionId())
+                        .totalCostRp(bill.getTotalCostRp())
+                        .remainingBalanceRp(charge.getBalanceAfter())
+                        .totalEnergyWh(bill.getTotalEnergyWh())
+                        .build();
+            }
 
-        if (!charge.isPaymentSuccess()) {
-            String failureMsg =
-                    charge.getMessage() != null
-                            ? charge.getMessage()
-                            : "Saldo tidak mencukupi untuk menyelesaikan sesi";
+            log.info(
+                    "Tap Out card charge succeeded: sessionId={}, transactionId={}, amountRp={}, balanceAfterRp={}, idempotentReplay={}",
+                    active.getSessionId(),
+                    charge.getTransactionId(),
+                    bill.getTotalCostRp(),
+                    charge.getBalanceAfter(),
+                    charge.getIdempotentReplay());
+
+            SessionPort.CompleteSessionCommand completeCmd =
+                    SessionPort.CompleteSessionCommand.builder()
+                            .endTime(endTime)
+                            .finalMeterWh(finalMeter)
+                            .finalMeterRecordedAt(endTime)
+                            .totalEnergyWh(bill.getTotalEnergyWh())
+                            .durationSeconds(bill.getRentalDurationSeconds())
+                            .baseCostRp(bill.getBaseCostRp())
+                            .rentalCostRp(bill.getRentalCostRp())
+                            .energyCostRp(bill.getEnergyCostRp())
+                            .totalCostRp(bill.getTotalCostRp())
+                            .estimatedPlnCostRp(bill.getEstimatedPlnCostRp())
+                            .idempotencyKey(chargeKey)
+                            .cardUidHash(request.getCardUidHash())
+                            .build();
+
+            sessionPort.completeSession(active.getSessionId(), completeCmd);
+
             recordTapSafe(
                     deviceCtx,
                     request.getCardUidHash(),
                     active.getCardId(),
                     TapType.TAP_OUT.name(),
-                    "REJECTED_LOW_BALANCE",
-                    failureMsg,
+                    "SUCCESS",
+                    "Sesi selesai dan pembayaran berhasil",
                     idempotencyKey);
-            Map<String, Object> displayData = new HashMap<>();
-            displayData.put("requiredAmountRp", bill.getTotalCostRp());
-            if (charge.getShortfallAmount() != null) {
-                displayData.put("shortfallAmountRp", charge.getShortfallAmount());
-            }
+
+            String commandId =
+                    deviceMessagingPort.publishCommand(
+                            deviceCtx.getDeviceId(),
+                            CommandAction.STOP_SESSION,
+                            Map.of(
+                                    "sessionId", active.getSessionId().toString(),
+                                    "lockerId", deviceCtx.getLockerId().toString()));
+
+            Map<String, Object> receipt = new HashMap<>();
+            receipt.put("sessionId", active.getSessionId().toString());
+            receipt.put("durationSeconds", bill.getRentalDurationSeconds());
+            receipt.put("totalEnergyWh", bill.getTotalEnergyWh());
+            receipt.put("baseCostRp", bill.getBaseCostRp());
+            receipt.put("rentalCostRp", bill.getRentalCostRp());
+            receipt.put("energyCostRp", bill.getEnergyCostRp());
+            receipt.put("totalCostRp", bill.getTotalCostRp());
+            receipt.put("remainingBalanceRp", charge.getBalanceAfter());
             deviceMessagingPort.publishDisplay(
                     deviceCtx.getDeviceId(),
-                    DisplayScreenType.ERROR_MESSAGE,
-                    "Saldo Tidak Cukup",
-                    failureMsg,
-                    displayData);
-            return new TapEventOutcomeResponse(
-                    false,
-                    false,
-                    TapType.TAP_OUT.name(),
-                    "REJECTED_LOW_BALANCE",
-                    failureMsg,
+                    DisplayScreenType.TAP_OUT_SUMMARY,
+                    "Terima Kasih",
+                    "Total: Rp"
+                            + bill.getTotalCostRp()
+                            + " | Sisa saldo: Rp"
+                            + charge.getBalanceAfter(),
+                    receipt);
+
+            AnalyticsPort.CompletedSessionFact fact =
+                    AnalyticsPort.CompletedSessionFact.builder()
+                            .sessionId(active.getSessionId())
+                            .stationId(active.getStationId())
+                            .lockerId(active.getLockerId())
+                            .cardId(active.getCardId())
+                            .durationSeconds(bill.getRentalDurationSeconds())
+                            .totalEnergyWh(bill.getTotalEnergyWh())
+                            .totalCostRp(bill.getTotalCostRp())
+                            .estimatedPlnCostRp(bill.getEstimatedPlnCostRp())
+                            .completedAt(endTime)
+                            .build();
+            analyticsPort.ingestCompletedSession(fact);
+
+            log.info(
+                    "Tap Out orchestration succeeded: deviceId={}, lockerId={}, sessionId={}, commandId={}, totalCostRp={}, remainingBalanceRp={}",
+                    deviceCtx.getDeviceId(),
+                    deviceCtx.getLockerId(),
                     active.getSessionId(),
-                    null,
+                    commandId,
                     bill.getTotalCostRp(),
-                    charge.getBalanceAfter(),
-                    bill.getTotalEnergyWh());
+                    charge.getBalanceAfter());
+
+            return TapEventOutcomeResponse.builder()
+                    .accepted(true)
+                    .duplicate(false)
+                    .tapType(TapType.TAP_OUT.name())
+                    .resultCode("SUCCESS")
+                    .message("Sesi selesai dan pembayaran berhasil")
+                    .sessionId(active.getSessionId())
+                    .commandId(commandId)
+                    .totalCostRp(bill.getTotalCostRp())
+                    .remainingBalanceRp(charge.getBalanceAfter())
+                    .totalEnergyWh(bill.getTotalEnergyWh())
+                    .build();
+        } finally {
+            restoreMdc("sessionId", previousSessionId);
         }
-
-        SessionPort.CompleteSessionCommand completeCmd = new SessionPort.CompleteSessionCommand();
-        completeCmd.setEndTime(endTime);
-        completeCmd.setFinalMeterWh(finalMeter);
-        completeCmd.setFinalMeterRecordedAt(endTime);
-        completeCmd.setTotalEnergyWh(bill.getTotalEnergyWh());
-        completeCmd.setDurationSeconds(bill.getRentalDurationSeconds());
-        completeCmd.setBaseCostRp(bill.getBaseCostRp());
-        completeCmd.setRentalCostRp(bill.getRentalCostRp());
-        completeCmd.setEnergyCostRp(bill.getEnergyCostRp());
-        completeCmd.setTotalCostRp(bill.getTotalCostRp());
-        completeCmd.setEstimatedPlnCostRp(bill.getEstimatedPlnCostRp());
-        completeCmd.setIdempotencyKey(chargeKey);
-        completeCmd.setCardUidHash(request.getCardUidHash());
-
-        sessionPort.completeSession(active.getSessionId(), completeCmd);
-
-        recordTapSafe(
-                deviceCtx,
-                request.getCardUidHash(),
-                active.getCardId(),
-                TapType.TAP_OUT.name(),
-                "SUCCESS",
-                "Sesi selesai dan pembayaran berhasil",
-                idempotencyKey);
-
-        String commandId =
-                deviceMessagingPort.publishCommand(
-                        deviceCtx.getDeviceId(),
-                        CommandAction.STOP_SESSION,
-                        Map.of(
-                                "sessionId", active.getSessionId().toString(),
-                                "lockerId", deviceCtx.getLockerId().toString()));
-
-        Map<String, Object> receipt = new HashMap<>();
-        receipt.put("sessionId", active.getSessionId().toString());
-        receipt.put("durationSeconds", bill.getRentalDurationSeconds());
-        receipt.put("totalEnergyWh", bill.getTotalEnergyWh());
-        receipt.put("baseCostRp", bill.getBaseCostRp());
-        receipt.put("rentalCostRp", bill.getRentalCostRp());
-        receipt.put("energyCostRp", bill.getEnergyCostRp());
-        receipt.put("totalCostRp", bill.getTotalCostRp());
-        receipt.put("remainingBalanceRp", charge.getBalanceAfter());
-        deviceMessagingPort.publishDisplay(
-                deviceCtx.getDeviceId(),
-                DisplayScreenType.TAP_OUT_SUMMARY,
-                "Terima Kasih",
-                "Total: Rp"
-                        + bill.getTotalCostRp()
-                        + " | Sisa saldo: Rp"
-                        + charge.getBalanceAfter(),
-                receipt);
-
-        AnalyticsPort.CompletedSessionFact fact = new AnalyticsPort.CompletedSessionFact();
-        fact.setSessionId(active.getSessionId());
-        fact.setStationId(active.getStationId());
-        fact.setLockerId(active.getLockerId());
-        fact.setCardId(active.getCardId());
-        fact.setDurationSeconds(bill.getRentalDurationSeconds());
-        fact.setTotalEnergyWh(bill.getTotalEnergyWh());
-        fact.setTotalCostRp(bill.getTotalCostRp());
-        fact.setEstimatedPlnCostRp(bill.getEstimatedPlnCostRp());
-        fact.setCompletedAt(endTime);
-        analyticsPort.ingestCompletedSession(fact);
-
-        return new TapEventOutcomeResponse(
-                true,
-                false,
-                TapType.TAP_OUT.name(),
-                "SUCCESS",
-                "Sesi selesai dan pembayaran berhasil",
-                active.getSessionId(),
-                commandId,
-                bill.getTotalCostRp(),
-                charge.getBalanceAfter(),
-                bill.getTotalEnergyWh());
     }
 
     private void recordTapSafe(
@@ -518,16 +643,18 @@ public class TapOrchestrationService {
             String result,
             String message,
             String idempotencyKey) {
-        SessionPort.TapEventRecordCommand cmd = new SessionPort.TapEventRecordCommand();
-        cmd.setDeviceId(deviceCtx.getDeviceId());
-        cmd.setLockerId(deviceCtx.getLockerId());
-        cmd.setStationId(deviceCtx.getStationId());
-        cmd.setCardUidHash(cardUidHash);
-        cmd.setCardId(cardId);
-        cmd.setTapType(tapType);
-        cmd.setResult(result);
-        cmd.setMessage(message);
-        cmd.setIdempotencyKey(idempotencyKey);
+        SessionPort.TapEventRecordCommand cmd =
+                SessionPort.TapEventRecordCommand.builder()
+                        .deviceId(deviceCtx.getDeviceId())
+                        .lockerId(deviceCtx.getLockerId())
+                        .stationId(deviceCtx.getStationId())
+                        .cardUidHash(cardUidHash)
+                        .cardId(cardId)
+                        .tapType(tapType)
+                        .result(result)
+                        .message(message)
+                        .idempotencyKey(idempotencyKey)
+                        .build();
         sessionPort.recordTapEvent(cmd);
     }
 
@@ -536,7 +663,24 @@ public class TapOrchestrationService {
             deviceMessagingPort.publishDisplay(
                     deviceId, DisplayScreenType.ERROR_MESSAGE, title, message, Map.of());
         } catch (Exception ex) {
-            log.warn("Non-fatal display publish failure: deviceId={}", deviceId);
+            log.warn(
+                    "Non-fatal display publish failure: deviceId={}, error={}",
+                    deviceId,
+                    ex.getMessage());
+        }
+    }
+
+    private static void putIfPresent(String key, UUID value) {
+        if (value != null) {
+            MDC.put(key, value.toString());
+        }
+    }
+
+    private static void restoreMdc(String key, String previousValue) {
+        if (previousValue == null) {
+            MDC.remove(key);
+        } else {
+            MDC.put(key, previousValue);
         }
     }
 }

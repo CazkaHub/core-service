@@ -6,7 +6,13 @@ import jakarta.validation.constraints.Size;
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.UUID;
+import lombok.Getter;
+import lombok.NoArgsConstructor;
+import lombok.Setter;
 
+@Getter
+@Setter
+@NoArgsConstructor
 public class TapEventRequest {
 
     @NotNull(message = "deviceId wajib diisi")
@@ -23,46 +29,4 @@ public class TapEventRequest {
     private BigDecimal currentEnergyWh;
 
     private Instant occurredAt;
-
-    public TapEventRequest() {}
-
-    public UUID getDeviceId() {
-        return deviceId;
-    }
-
-    public void setDeviceId(UUID deviceId) {
-        this.deviceId = deviceId;
-    }
-
-    public String getCardUidHash() {
-        return cardUidHash;
-    }
-
-    public void setCardUidHash(String cardUidHash) {
-        this.cardUidHash = cardUidHash;
-    }
-
-    public String getIdempotencyKey() {
-        return idempotencyKey;
-    }
-
-    public void setIdempotencyKey(String idempotencyKey) {
-        this.idempotencyKey = idempotencyKey;
-    }
-
-    public BigDecimal getCurrentEnergyWh() {
-        return currentEnergyWh;
-    }
-
-    public void setCurrentEnergyWh(BigDecimal currentEnergyWh) {
-        this.currentEnergyWh = currentEnergyWh;
-    }
-
-    public Instant getOccurredAt() {
-        return occurredAt;
-    }
-
-    public void setOccurredAt(Instant occurredAt) {
-        this.occurredAt = occurredAt;
-    }
 }

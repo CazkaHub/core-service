@@ -1,38 +1,28 @@
 package com.cazka.core.integration.card;
 
 import com.cazka.core.common.error.CoreException;
-import com.cazka.core.config.CoreProperties;
-import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
-import org.slf4j.MDC;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
-import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestClient;
 import tools.jackson.databind.ObjectMapper;
 
+@Slf4j
 @Component
+@RequiredArgsConstructor
 public class CardClientAdapter implements CardPort {
 
-    private final RestClient restClient;
-    private final ObjectMapper objectMapper;
+    @Qualifier("cardRestClient")
+    private final RestClient cardRestClient;
 
-    public CardClientAdapter(CoreProperties properties, ObjectMapper objectMapper) {
-        this.objectMapper = objectMapper;
-        SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
-        factory.setConnectTimeout(
-                Duration.ofMillis(properties.getCore().getHttpConnectTimeoutMs()));
-        factory.setReadTimeout(Duration.ofMillis(properties.getCore().getHttpReadTimeoutMs()));
-        this.restClient =
-                RestClient.builder()
-                        .baseUrl(properties.getCore().getCardServiceBaseUrl())
-                        .requestFactory(factory)
-                        .build();
-    }
+    private final ObjectMapper objectMapper;
 
     @Override
     public VerifyCardResultDto verifyForTapIn(String cardUidHash, long minBalanceRequired) {
@@ -40,16 +30,15 @@ public class CardClientAdapter implements CardPort {
             Map<String, Object> body = new HashMap<>();
             body.put("cardUidHash", cardUidHash);
             body.put("minBalanceRequired", minBalanceRequired);
-            RestClient.RequestBodySpec req =
-                    restClient
+
+            VerifyCardResultDto res =
+                    cardRestClient
                             .post()
                             .uri("/internal/v1/cards/verify-for-tapin")
-                            .contentType(MediaType.APPLICATION_JSON);
-            String requestId = MDC.get("requestId");
-            if (requestId != null && !requestId.isBlank()) {
-                req = req.header("X-Request-Id", requestId);
-            }
-            VerifyCardResultDto res = req.body(body).retrieve().body(VerifyCardResultDto.class);
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .body(body)
+                            .retrieve()
+                            .body(VerifyCardResultDto.class);
             if (res == null) {
                 throw new CoreException(
                         "ERR_CARD_SERVICE_UNAVAILABLE",
@@ -60,6 +49,7 @@ public class CardClientAdapter implements CardPort {
         } catch (CoreException ex) {
             throw ex;
         } catch (Exception ex) {
+            log.error("Failed verifying card in Card Service: error={}", ex.getMessage());
             throw new CoreException(
                     "ERR_CARD_SERVICE_UNAVAILABLE",
                     "Gagal memverifikasi kartu di Card Service",
@@ -76,16 +66,14 @@ public class CardClientAdapter implements CardPort {
         body.put("amount", amount);
         body.put("idempotencyKey", idempotencyKey);
         try {
-            RestClient.RequestBodySpec req =
-                    restClient
+            ChargeCardResultDto res =
+                    cardRestClient
                             .post()
                             .uri("/internal/v1/cards/charge")
-                            .contentType(MediaType.APPLICATION_JSON);
-            String requestId = MDC.get("requestId");
-            if (requestId != null && !requestId.isBlank()) {
-                req = req.header("X-Request-Id", requestId);
-            }
-            ChargeCardResultDto res = req.body(body).retrieve().body(ChargeCardResultDto.class);
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .body(body)
+                            .retrieve()
+                            .body(ChargeCardResultDto.class);
             if (res == null) {
                 throw new CoreException(
                         "ERR_CARD_CHARGE_FAILED",
@@ -100,12 +88,20 @@ public class CardClientAdapter implements CardPort {
                     return objectMapper.readValue(
                             ex.getResponseBodyAsString(), ChargeCardResultDto.class);
                 } catch (Exception parseEx) {
+                    log.error(
+                            "Failed parsing Card Service charge error response: sessionId={}, status={}",
+                            sessionId,
+                            ex.getStatusCode().value());
                     throw new CoreException(
                             "ERR_CARD_CHARGE_FAILED",
                             "Gagal memproses respons debit dari Card Service",
                             HttpStatus.BAD_GATEWAY);
                 }
             }
+            log.error(
+                    "Card Service charge rejected with HTTP {}: sessionId={}",
+                    ex.getStatusCode().value(),
+                    sessionId);
             throw new CoreException(
                     "ERR_CARD_CHARGE_FAILED",
                     "Gagal melakukan debit kartu di Card Service",
@@ -113,6 +109,11 @@ public class CardClientAdapter implements CardPort {
         } catch (CoreException ex) {
             throw ex;
         } catch (Exception ex) {
+            log.error(
+                    "Failed calling Card Service charge: sessionId={}, amountRp={}, error={}",
+                    sessionId,
+                    amount,
+                    ex.getMessage());
             throw new CoreException(
                     "ERR_CARD_CHARGE_FAILED",
                     "Gagal menghubungi Card Service saat debit",

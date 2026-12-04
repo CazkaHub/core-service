@@ -1,7 +1,9 @@
 package com.cazka.core.common.error;
 
+import lombok.Getter;
 import org.springframework.http.HttpStatus;
 
+@Getter
 public class CoreException extends RuntimeException {
 
     private final String errorCode;
@@ -11,13 +13,5 @@ public class CoreException extends RuntimeException {
         super(message);
         this.errorCode = errorCode;
         this.httpStatus = httpStatus;
-    }
-
-    public String getErrorCode() {
-        return errorCode;
-    }
-
-    public HttpStatus getHttpStatus() {
-        return httpStatus;
     }
 }

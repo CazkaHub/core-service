@@ -1,51 +1,43 @@
 package com.cazka.core.integration.registry;
 
 import com.cazka.core.common.error.CoreException;
-import com.cazka.core.config.CoreProperties;
-import java.net.http.HttpClient;
-import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
-import org.slf4j.MDC;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
-import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestClient;
 
+@Slf4j
 @Component
+@RequiredArgsConstructor
 public class RegistryClientAdapter implements RegistryPort {
 
-    private final RestClient restClient;
-
-    public RegistryClientAdapter(CoreProperties properties) {
-        HttpClient httpClient =
-                HttpClient.newBuilder()
-                        .connectTimeout(
-                                Duration.ofMillis(properties.getCore().getHttpConnectTimeoutMs()))
-                        .build();
-        JdkClientHttpRequestFactory factory = new JdkClientHttpRequestFactory(httpClient);
-        factory.setReadTimeout(Duration.ofMillis(properties.getCore().getHttpReadTimeoutMs()));
-        this.restClient =
-                RestClient.builder()
-                        .baseUrl(properties.getCore().getDeviceRegistryBaseUrl())
-                        .requestFactory(factory)
-                        .build();
-    }
+    @Qualifier("registryRestClient")
+    private final RestClient registryRestClient;
 
     @Override
     public Optional<DeviceContextDto> resolveDeviceContext(UUID deviceId) {
         try {
-            RestClient.RequestHeadersSpec<?> req =
-                    restClient.get().uri("/internal/v1/devices/{deviceId}/context", deviceId);
-            req = withRequestId(req);
-            return Optional.ofNullable(req.retrieve().body(DeviceContextDto.class));
+            return Optional.ofNullable(
+                    registryRestClient
+                            .get()
+                            .uri("/internal/v1/devices/{deviceId}/context", deviceId)
+                            .retrieve()
+                            .body(DeviceContextDto.class));
         } catch (HttpClientErrorException.NotFound ex) {
             return Optional.empty();
         } catch (Exception ex) {
+            log.error(
+                    "Failed resolving device context from Device Registry: deviceId={}, error={}",
+                    deviceId,
+                    ex.getMessage());
             throw new CoreException(
                     "ERR_REGISTRY_UNAVAILABLE",
                     "Gagal menghubungi Device Registry Service",
@@ -56,13 +48,19 @@ public class RegistryClientAdapter implements RegistryPort {
     @Override
     public Optional<LockerActiveDeviceDto> resolveActiveDeviceByLocker(UUID lockerId) {
         try {
-            RestClient.RequestHeadersSpec<?> req =
-                    restClient.get().uri("/internal/v1/lockers/{lockerId}/active-device", lockerId);
-            req = withRequestId(req);
-            return Optional.ofNullable(req.retrieve().body(LockerActiveDeviceDto.class));
+            return Optional.ofNullable(
+                    registryRestClient
+                            .get()
+                            .uri("/internal/v1/lockers/{lockerId}/active-device", lockerId)
+                            .retrieve()
+                            .body(LockerActiveDeviceDto.class));
         } catch (HttpClientErrorException.NotFound ex) {
             return Optional.empty();
         } catch (Exception ex) {
+            log.error(
+                    "Failed resolving active device by locker from Device Registry: lockerId={}, error={}",
+                    lockerId,
+                    ex.getMessage());
             throw new CoreException(
                     "ERR_REGISTRY_UNAVAILABLE",
                     "Gagal menghubungi Device Registry Service",
@@ -78,17 +76,15 @@ public class RegistryClientAdapter implements RegistryPort {
             body.put("status", status);
             body.put("reason", reason);
             body.put("actorUserId", actorUserId);
-            RestClient.RequestBodySpec req =
-                    restClient
+
+            LockerServiceStatusUpdateResult res =
+                    registryRestClient
                             .patch()
                             .uri("/internal/v1/lockers/{lockerId}/service-status", lockerId)
-                            .contentType(MediaType.APPLICATION_JSON);
-            String requestId = MDC.get("requestId");
-            if (requestId != null && !requestId.isBlank()) {
-                req = req.header("X-Request-Id", requestId);
-            }
-            LockerServiceStatusUpdateResult res =
-                    req.body(body).retrieve().body(LockerServiceStatusUpdateResult.class);
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .body(body)
+                            .retrieve()
+                            .body(LockerServiceStatusUpdateResult.class);
             if (res == null) {
                 throw new CoreException(
                         "ERR_REGISTRY_UNAVAILABLE",
@@ -102,18 +98,15 @@ public class RegistryClientAdapter implements RegistryPort {
         } catch (CoreException ex) {
             throw ex;
         } catch (Exception ex) {
+            log.error(
+                    "Failed updating locker service status in Device Registry: lockerId={}, status={}, error={}",
+                    lockerId,
+                    status,
+                    ex.getMessage());
             throw new CoreException(
                     "ERR_REGISTRY_UNAVAILABLE",
                     "Gagal memperbarui status loker di Device Registry Service",
                     HttpStatus.BAD_GATEWAY);
         }
-    }
-
-    private RestClient.RequestHeadersSpec<?> withRequestId(RestClient.RequestHeadersSpec<?> req) {
-        String requestId = MDC.get("requestId");
-        if (requestId != null && !requestId.isBlank()) {
-            return req.header("X-Request-Id", requestId);
-        }
-        return req;
     }
 }

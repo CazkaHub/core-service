@@ -5,6 +5,7 @@ import com.nimbusds.jose.JWSAlgorithm;
 import com.nimbusds.jose.crypto.RSASSAVerifier;
 import com.nimbusds.jwt.JWTClaimsSet;
 import com.nimbusds.jwt.SignedJWT;
+import jakarta.annotation.PostConstruct;
 import java.security.KeyFactory;
 import java.security.interfaces.RSAPublicKey;
 import java.security.spec.X509EncodedKeySpec;
@@ -13,15 +14,23 @@ import java.time.Instant;
 import java.util.Base64;
 import java.util.Date;
 import java.util.UUID;
+import lombok.AccessLevel;
+import lombok.AllArgsConstructor;
+import lombok.Getter;
+import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
 
 @Component
+@RequiredArgsConstructor
 public class RsaJwtVerifier {
 
-    private final RSAPublicKey publicKey;
-    private final String issuer;
+    private final CoreProperties properties;
 
-    public RsaJwtVerifier(CoreProperties properties) {
+    private RSAPublicKey publicKey;
+    private String issuer;
+
+    @PostConstruct
+    void init() {
         CoreProperties.Jwt jwt = properties.getSecurity().getJwt();
         this.issuer = jwt.getIssuer();
         this.publicKey = parsePublicKey(jwt.getPublicKey());
@@ -81,15 +90,12 @@ public class RsaJwtVerifier {
         }
     }
 
+    @Getter
+    @AllArgsConstructor(access = AccessLevel.PRIVATE)
     public static class VerificationResult {
 
         private final JwtPrincipal principal;
         private final String errorCode;
-
-        private VerificationResult(JwtPrincipal principal, String errorCode) {
-            this.principal = principal;
-            this.errorCode = errorCode;
-        }
 
         public static VerificationResult valid(JwtPrincipal principal) {
             return new VerificationResult(principal, null);
@@ -105,14 +111,6 @@ public class RsaJwtVerifier {
 
         public boolean isValid() {
             return principal != null;
-        }
-
-        public JwtPrincipal getPrincipal() {
-            return principal;
-        }
-
-        public String getErrorCode() {
-            return errorCode;
         }
     }
 }

@@ -8,6 +8,7 @@ import com.cazka.core.lockeroperation.application.LockerServiceStatusUseCase;
 import jakarta.validation.Valid;
 import java.time.Clock;
 import java.util.UUID;
+import lombok.RequiredArgsConstructor;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.core.Authentication;
@@ -19,16 +20,11 @@ import org.springframework.web.bind.annotation.RestController;
 
 @RestController
 @RequestMapping("/api/v1/lockers")
+@RequiredArgsConstructor
 public class LockerServiceStatusController {
 
     private final LockerServiceStatusUseCase lockerServiceStatusUseCase;
     private final Clock clock;
-
-    public LockerServiceStatusController(
-            LockerServiceStatusUseCase lockerServiceStatusUseCase, Clock clock) {
-        this.lockerServiceStatusUseCase = lockerServiceStatusUseCase;
-        this.clock = clock;
-    }
 
     @PatchMapping("/{lockerId}/service-status")
     public ResponseEntity<ApiResponse<LockerServiceStatusResponse>> updateServiceStatus(
