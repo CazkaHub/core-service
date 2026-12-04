@@ -19,6 +19,7 @@ cazka:
     http-connect-timeout-ms: 1000
     http-read-timeout-ms: 2000
     analytics-ingest-enabled: true
+    mqtt-enabled: false
     mqtt-transport-mode: stub
 
 management:

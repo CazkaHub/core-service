@@ -63,8 +63,8 @@ import tools.jackson.databind.ObjectMapper;
 @Slf4j
 @Component
 @ConditionalOnProperty(
-        name = "cazka.core.mqtt-transport-mode",
-        havingValue = "aws-iot",
+        name = "cazka.core.mqtt-enabled",
+        havingValue = "true",
         matchIfMissing = true)
 @RequiredArgsConstructor(onConstructor_ = @Autowired)
 public class AwsIotMqttDeviceMessagingAdapter
@@ -645,11 +645,14 @@ public class AwsIotMqttDeviceMessagingAdapter
                     return thread;
                 });
         log.info(
-                "Starting AWS IoT Core MQTT listener: endpoint={}:{}, region={}, clientIdPrefix={}, uplinkTopics=[{}, {}, {}]",
+                "Starting AWS IoT Core MQTT listener: endpoint={}:{}, region={}, clientIdPrefix={}, rootCaConfigured={}, certConfigured={}, keyConfigured={}, uplinkTopics=[{}, {}, {}]",
                 normalizeBrokerEndpoint(awsIotProperties.getBrokerEndpoint()),
                 awsIotProperties.getMqttPort(),
                 awsIotProperties.getRegion(),
                 awsIotProperties.getClientIdPrefix(),
+                isNotBlank(awsIotProperties.getRootCaPem()),
+                isNotBlank(awsIotProperties.getCertificatePem()),
+                isNotBlank(awsIotProperties.getPrivateKeyPem()),
                 SUB_TAP,
                 SUB_HARDWARE_STATE,
                 SUB_TELEMETRY);
@@ -916,6 +919,10 @@ public class AwsIotMqttDeviceMessagingAdapter
                     ex.getReasonCode(),
                     ex.getMessage());
         }
+    }
+
+    private static boolean isNotBlank(String value) {
+        return value != null && !value.isBlank();
     }
 
     private static long elapsedMs(long startNanos) {

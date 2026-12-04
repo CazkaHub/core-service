@@ -12,7 +12,8 @@ import org.springframework.test.context.DynamicPropertySource;
 
 @SpringBootTest(
         properties = {
-            "cazka.core.mqtt-transport-mode=aws-iot",
+            "cazka.core.mqtt-enabled=true",
+            "cazka.core.mqtt-transport-mode=stub",
             "aws.iot.connection-retry-delay-ms=60000"
         })
 class AwsIotContextWiringTest {

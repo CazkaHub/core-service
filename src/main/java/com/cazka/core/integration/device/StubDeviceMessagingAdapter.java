@@ -11,13 +11,13 @@ import org.springframework.stereotype.Component;
 
 @Slf4j
 @Component
-@ConditionalOnProperty(name = "cazka.core.mqtt-transport-mode", havingValue = "stub")
+@ConditionalOnProperty(name = "cazka.core.mqtt-enabled", havingValue = "false")
 public class StubDeviceMessagingAdapter implements DeviceMessagingPort {
 
     @PostConstruct
     void logStubModeWarning() {
         log.warn(
-                "MQTT transport is running in STUB mode (cazka.core.mqtt-transport-mode=stub) — NOT connected to AWS IoT Core and NOT listening to uplink topics");
+                "MQTT transport is running in STUB mode (cazka.core.mqtt-enabled=false) — NOT connected to AWS IoT Core and NOT listening to uplink topics");
     }
 
     @Override
