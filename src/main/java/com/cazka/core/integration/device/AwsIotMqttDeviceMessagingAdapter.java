@@ -1,6 +1,7 @@
 package com.cazka.core.integration.device;
 
 import com.cazka.core.common.error.CoreException;
+import com.cazka.core.common.logging.SensitiveDataMasker;
 import com.cazka.core.config.AwsIotProperties;
 import com.cazka.core.tap.api.dto.HardwareStateEventRequest;
 import com.cazka.core.tap.api.dto.TapEventOutcomeResponse;
@@ -13,8 +14,10 @@ import jakarta.validation.ConstraintViolation;
 import jakarta.validation.Validator;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -24,6 +27,8 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import javax.net.ssl.SSLSocketFactory;
 import lombok.AllArgsConstructor;
@@ -78,7 +83,11 @@ public class AwsIotMqttDeviceMessagingAdapter
 
     private static final int QOS_AT_MOST_ONCE = 0;
     private static final int QOS_AT_LEAST_ONCE = 1;
+    private static final int SUBACK_FAILURE_CODE = 0x80;
+    private static final int MAX_LOGGED_PAYLOAD_CHARS = 2048;
     private static final String THING_NAME_PREFIX = "cazka-esp32-";
+    private static final Pattern SENSITIVE_JSON_FIELD_PATTERN =
+            Pattern.compile("(\"(?:cardUidHash|idempotencyKey)\"\\s*:\\s*\")([^\"]*)(\")");
 
     private final AwsIotProperties awsIotProperties;
     private final ObjectMapper objectMapper;
@@ -139,14 +148,15 @@ public class AwsIotMqttDeviceMessagingAdapter
 
         long durationMs = publish(deviceId, topic, payload, QOS_AT_LEAST_ONCE, false, "MQTT-04");
         log.info(
-                "Published MQTT-04 command via AWS IoT Core: commandId={}, deviceId={}, topic={}, action={}, qos={}, retained={}, durationMs={}",
+                "Published MQTT-04 command via AWS IoT Core: commandId={}, deviceId={}, topic={}, action={}, qos={}, retained={}, durationMs={}, payload={}",
                 commandId,
                 deviceId,
                 topic,
                 action,
                 QOS_AT_LEAST_ONCE,
                 false,
-                durationMs);
+                durationMs,
+                payload);
         return commandId;
     }
 
@@ -171,14 +181,15 @@ public class AwsIotMqttDeviceMessagingAdapter
 
         long durationMs = publish(deviceId, topic, payload, QOS_AT_LEAST_ONCE, true, "MQTT-05");
         log.info(
-                "Published MQTT-05 display via AWS IoT Core: deviceId={}, topic={}, screenType={}, title={}, qos={}, retained={}, durationMs={}",
+                "Published MQTT-05 display via AWS IoT Core: deviceId={}, topic={}, screenType={}, title={}, qos={}, retained={}, durationMs={}, payload={}",
                 deviceId,
                 topic,
                 screenType,
                 title,
                 QOS_AT_LEAST_ONCE,
                 true,
-                durationMs);
+                durationMs,
+                payload);
     }
 
     private long publish(
@@ -309,17 +320,18 @@ public class AwsIotMqttDeviceMessagingAdapter
             int qos = message != null ? message.getQos() : QOS_AT_MOST_ONCE;
             boolean retained = message != null && message.isRetained();
             boolean duplicate = message != null && message.isDuplicate();
-            inboundMessagesReceived.incrementAndGet();
+            long count = inboundMessagesReceived.incrementAndGet();
 
-            log.debug(
-                    "Inbound AWS IoT Core MQTT frame queued: topic={}, qos={}, retained={}, duplicate={}, payloadBytes={}",
+            log.info(
+                    "MQTT message arrived from AWS IoT Core: topic={}, qos={}, retained={}, duplicate={}, payloadBytes={}, messageCount={}",
                     topic,
                     qos,
                     retained,
                     duplicate,
-                    payloadBytes.length);
+                    payloadBytes.length,
+                    count);
             getOrCreateInboundExecutor()
-                    .submit(() ->
+                    .execute(() ->
                             handleInboundMessage(topic, payloadBytes, qos, retained, duplicate));
         } catch (Throwable ex) {
             // Never propagate exceptions to Paho's CommsCallback thread, which would terminate the
@@ -353,14 +365,17 @@ public class AwsIotMqttDeviceMessagingAdapter
         String requestId = "mqtt-" + UUID.randomUUID();
         MDC.put("requestId", requestId);
         MDC.put("mqttTopic", topic);
+        String json = new String(payloadBytes, StandardCharsets.UTF_8);
+        String maskedPayload = maskPayloadForLog(json);
         try {
             ParsedTopic parsed = parseUplinkTopic(topic);
             if (parsed == null) {
                 log.warn(
-                        "Ignoring unrecognized MQTT uplink topic={}, qos={}, payloadBytes={}",
+                        "Ignoring unrecognized MQTT uplink topic={}, qos={}, payloadBytes={}, expectedPattern=chargelocker/v1/up/{{uuid|cazka-esp32-uuid}}/{{tap|hardware-state|telemetry}}, payload={}",
                         topic,
                         qos,
-                        payloadBytes.length);
+                        payloadBytes.length,
+                        maskedPayload);
                 return;
             }
             UUID deviceId = parsed.getDeviceId();
@@ -369,16 +384,16 @@ public class AwsIotMqttDeviceMessagingAdapter
             MDC.put("operation", "mqtt." + eventType);
 
             log.info(
-                    "Received MQTT uplink event: eventType={}, deviceId={}, topic={}, qos={}, retained={}, duplicate={}, payloadBytes={}",
+                    "Consuming MQTT uplink message: eventType={}, deviceId={}, topic={}, qos={}, retained={}, duplicate={}, payloadBytes={}, payload={}",
                     eventType,
                     deviceId,
                     topic,
                     qos,
                     retained,
                     duplicate,
-                    payloadBytes.length);
+                    payloadBytes.length,
+                    maskedPayload);
 
-            String json = new String(payloadBytes, StandardCharsets.UTF_8);
             TapOrchestrationService orchestration = tapOrchestrationProvider.getObject();
 
             switch (eventType) {
@@ -390,10 +405,11 @@ public class AwsIotMqttDeviceMessagingAdapter
                         processTelemetryMessage(topic, deviceId, json, orchestration, startNanos);
                 default ->
                         log.warn(
-                                "Ignoring unsupported MQTT uplink eventType={}, deviceId={}, topic={}",
+                                "Ignoring unsupported MQTT uplink eventType={}, deviceId={}, topic={}, payload={}",
                                 eventType,
                                 deviceId,
-                                topic);
+                                topic,
+                                maskedPayload);
             }
         } catch (CoreException ex) {
             MDC.put("errorCode", ex.getErrorCode());
@@ -406,14 +422,15 @@ public class AwsIotMqttDeviceMessagingAdapter
                     ex.getHttpStatus().value(),
                     ex.getMessage(),
                     elapsedMs(startNanos));
-        } catch (Exception ex) {
+        } catch (Throwable ex) {
             MDC.put("outcome", "error");
             MDC.put("durationMs", String.valueOf(elapsedMs(startNanos)));
             log.error(
-                    "Unexpected failure processing inbound MQTT message: topic={}, errorType={}, message={}, durationMs={}",
+                    "Unexpected failure processing inbound MQTT message: topic={}, errorType={}, message={}, payload={}, durationMs={}",
                     topic,
                     ex.getClass().getSimpleName(),
                     ex.getMessage(),
+                    maskedPayload,
                     elapsedMs(startNanos),
                     ex);
         } finally {
@@ -596,17 +613,39 @@ public class AwsIotMqttDeviceMessagingAdapter
                 String[] topics = new String[] {SUB_TAP, SUB_HARDWARE_STATE, SUB_TELEMETRY};
                 int[] qos = new int[] {QOS_AT_LEAST_ONCE, QOS_AT_LEAST_ONCE, QOS_AT_MOST_ONCE};
                 client.subscribe(topics, qos);
+                // Paho mutates the qos array in place with broker SUBACK granted QoS and does NOT
+                // throw when multiple topics are subscribed and one or more return 0x80 (128).
+                List<String> rejectedTopics = new ArrayList<>();
+                for (int i = 0; i < topics.length; i++) {
+                    if (qos[i] == SUBACK_FAILURE_CODE) {
+                        rejectedTopics.add(topics[i]);
+                    }
+                }
+                if (!rejectedTopics.isEmpty()) {
+                    subscribedForCurrentSession.set(false);
+                    log.error(
+                            "AWS IoT Core REJECTED MQTT subscription (SUBACK 0x80/128) for topics={}: clientId={}, grantedQos=[{}={}, {}={}, {}={}] — verify AWS IoT Policy allows iot:Subscribe and iot:Receive on these topic filters",
+                            rejectedTopics,
+                            client.getClientId(),
+                            SUB_TAP,
+                            qos[0],
+                            SUB_HARDWARE_STATE,
+                            qos[1],
+                            SUB_TELEMETRY,
+                            qos[2]);
+                    return;
+                }
                 subscribedForCurrentSession.set(true);
                 lastHeartbeatLogNanos.set(System.nanoTime());
                 log.info(
-                        "AWS IoT Core MQTT listener subscribed and actively listening: clientId={}, topics=[{} (QoS {}), {} (QoS {}), {} (QoS {})]",
+                        "AWS IoT Core MQTT listener subscribed and actively listening: clientId={}, topics=[{} (grantedQoS={}), {} (grantedQoS={}), {} (grantedQoS={})]",
                         client.getClientId(),
                         SUB_TAP,
-                        QOS_AT_LEAST_ONCE,
+                        qos[0],
                         SUB_HARDWARE_STATE,
-                        QOS_AT_LEAST_ONCE,
+                        qos[1],
                         SUB_TELEMETRY,
-                        QOS_AT_MOST_ONCE);
+                        qos[2]);
             } catch (MqttException ex) {
                 subscribedForCurrentSession.set(false);
                 Throwable root = ex.getCause();
@@ -919,6 +958,25 @@ public class AwsIotMqttDeviceMessagingAdapter
                     ex.getReasonCode(),
                     ex.getMessage());
         }
+    }
+
+    static String maskPayloadForLog(String rawPayload) {
+        if (rawPayload == null) {
+            return "";
+        }
+        String singleLine = rawPayload.replace('\r', ' ').replace('\n', ' ').trim();
+        Matcher matcher = SENSITIVE_JSON_FIELD_PATTERN.matcher(singleLine);
+        StringBuilder sb = new StringBuilder();
+        while (matcher.find()) {
+            String masked = SensitiveDataMasker.mask(matcher.group(2));
+            matcher.appendReplacement(
+                    sb, Matcher.quoteReplacement(matcher.group(1) + masked + matcher.group(3)));
+        }
+        matcher.appendTail(sb);
+        if (sb.length() > MAX_LOGGED_PAYLOAD_CHARS) {
+            return sb.substring(0, MAX_LOGGED_PAYLOAD_CHARS) + "...(truncated)";
+        }
+        return sb.toString();
     }
 
     private static boolean isNotBlank(String value) {

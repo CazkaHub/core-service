@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -351,8 +352,9 @@ class AwsIotMqttDeviceMessagingAdapterTest {
         ExecutorService rejectingExecutor = mock(ExecutorService.class);
         when(rejectingExecutor.isShutdown()).thenReturn(false);
         when(rejectingExecutor.isTerminated()).thenReturn(false);
-        when(rejectingExecutor.submit(any(Runnable.class)))
-                .thenThrow(new RejectedExecutionException("executor saturated"));
+        doThrow(new RejectedExecutionException("executor saturated"))
+                .when(rejectingExecutor)
+                .execute(any(Runnable.class));
         adapter.configureForTest(mqttClient, rejectingExecutor);
 
         MqttMessage msg = new MqttMessage("{}".getBytes(StandardCharsets.UTF_8));
@@ -361,6 +363,37 @@ class AwsIotMqttDeviceMessagingAdapterTest {
                                 "chargelocker/v1/up/" + UUID.randomUUID() + "/tap", msg))
                 .doesNotThrowAnyException();
         assertThat(adapter.getInboundMessagesReceived()).isEqualTo(1L);
+    }
+
+    @Test
+    void subscribeDetectsSuback0x80RejectionAndLeavesSubscribedFalse() throws Exception {
+        doAnswer(
+                        invocation -> {
+                            int[] qos = invocation.getArgument(1);
+                            qos[0] = 0x80; // AWS IoT Core rejected tap topic subscription
+                            qos[1] = 1;
+                            qos[2] = 0;
+                            return null;
+                        })
+                .when(mqttClient)
+                .subscribe(any(String[].class), any(int[].class));
+
+        adapter.connectComplete(false, "ssl://test-ats.iot.ap-southeast-1.amazonaws.com:8883");
+
+        assertThat(adapter.isSubscribed()).isFalse();
+    }
+
+    @Test
+    void maskPayloadForLogMasksCardUidHashAndIdempotencyKey() {
+        String raw =
+                "{\"cardUidHash\":\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\","
+                        + "\"idempotencyKey\":\"tap-in-550e8400-1764856800001\",\"currentEnergyWh\":12.5}";
+        String masked = AwsIotMqttDeviceMessagingAdapter.maskPayloadForLog(raw);
+
+        assertThat(masked).contains("\"cardUidHash\":\"e3b0...b855\"");
+        assertThat(masked).contains("\"idempotencyKey\":\"tap-...0001\"");
+        assertThat(masked).contains("\"currentEnergyWh\":12.5");
+        assertThat(masked).doesNotContain("98fc1c149afbf4c8996fb924");
     }
 
     @Test

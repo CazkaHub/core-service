@@ -10,7 +10,7 @@ spring:
     virtual:
       enabled: true
   config:
-    import: optional:configserver:${CAZKA_CONFIG_SERVER_URI:http://localhost:8888}
+    import: optional:configserver:${CAZKA_CONFIG_SERVER_URI:http://47.129.34.167:8888}
 
 cazka:
   core:

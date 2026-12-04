@@ -156,6 +156,15 @@ public class TapOrchestrationService {
     public void processTelemetry(TelemetryEventRequest request) {
         String readingType =
                 request.getReadingType() != null ? request.getReadingType() : "PERIODIC";
+        log.info(
+                "Processing MQTT-03 telemetry: deviceId={}, sessionId={}, voltageV={}, currentA={}, powerW={}, energyWh={}, readingType={}",
+                request.getDeviceId(),
+                request.getSessionId(),
+                request.getVoltageV(),
+                request.getCurrentA(),
+                request.getPowerW(),
+                request.getEnergyWh(),
+                readingType);
         TelemetryPort.TelemetryIngestCommand cmd =
                 TelemetryPort.TelemetryIngestCommand.builder()
                         .deviceId(request.getDeviceId())
@@ -171,7 +180,7 @@ public class TapOrchestrationService {
                                         : clock.instant())
                         .build();
         telemetryPort.ingest(cmd);
-        log.debug(
+        log.info(
                 "Forwarded MQTT-03 telemetry to Telemetry Service: deviceId={}, sessionId={}, powerW={}, energyWh={}, readingType={}",
                 request.getDeviceId(),
                 request.getSessionId(),
@@ -200,6 +209,14 @@ public class TapOrchestrationService {
         }
 
         RegistryPort.DeviceContextDto deviceCtx = deviceCtxOpt.get();
+        log.info(
+                "Resolved device context from Device Registry: deviceId={}, lockerId={}, stationId={}, deviceStatus={}, lockerStatus={}, allowedToTransact={}",
+                deviceCtx.getDeviceId(),
+                deviceCtx.getLockerId(),
+                deviceCtx.getStationId(),
+                deviceCtx.getDeviceStatus(),
+                deviceCtx.getLockerStatus(),
+                deviceCtx.isAllowedToTransact());
         String previousLockerId = MDC.get("lockerId");
         String previousStationId = MDC.get("stationId");
         putIfPresent("lockerId", deviceCtx.getLockerId());
@@ -290,6 +307,12 @@ public class TapOrchestrationService {
         BillingPort.ActiveTariffDto tariff;
         try {
             tariff = billingPort.getActiveTariff();
+            log.info(
+                    "Fetched active tariff from Billing Service: deviceId={}, lockerId={}, tariffId={}, minBalanceRequiredRp={}",
+                    deviceCtx.getDeviceId(),
+                    deviceCtx.getLockerId(),
+                    tariff.getId(),
+                    tariff.getMinBalanceRequiredRp());
         } catch (CoreException ex) {
             log.error(
                     "Active tariff unavailable during Tap In: deviceId={}, lockerId={}, errorCode={}",
@@ -311,6 +334,14 @@ public class TapOrchestrationService {
 
         CardPort.VerifyCardResultDto verify =
                 cardPort.verifyForTapIn(request.getCardUidHash(), tariff.getMinBalanceRequiredRp());
+        log.info(
+                "Verified card for Tap In via Card Service: deviceId={}, lockerId={}, cardId={}, valid={}, currentBalanceRp={}, rejectionCode={}",
+                deviceCtx.getDeviceId(),
+                deviceCtx.getLockerId(),
+                verify.getCardId(),
+                verify.isValid(),
+                verify.getCurrentBalance(),
+                verify.getRejectionCode());
         if (!verify.isValid()) {
             String rejection =
                     verify.getRejectionCode() != null
@@ -356,6 +387,12 @@ public class TapOrchestrationService {
                         .build();
 
         SessionPort.StartSessionResultDto started = sessionPort.startSession(startCmd);
+        log.info(
+                "Started charging session in Session Service: deviceId={}, lockerId={}, sessionId={}, status={}",
+                deviceCtx.getDeviceId(),
+                deviceCtx.getLockerId(),
+                started.getSessionId(),
+                started.getStatus());
 
         String previousSessionId = MDC.get("sessionId");
         putIfPresent("sessionId", started.getSessionId());
@@ -558,6 +595,12 @@ public class TapOrchestrationService {
                             .build();
 
             sessionPort.completeSession(active.getSessionId(), completeCmd);
+            log.info(
+                    "Completed session in Session Service: deviceId={}, lockerId={}, sessionId={}, totalCostRp={}",
+                    deviceCtx.getDeviceId(),
+                    deviceCtx.getLockerId(),
+                    active.getSessionId(),
+                    bill.getTotalCostRp());
 
             recordTapSafe(
                     deviceCtx,
@@ -656,6 +699,12 @@ public class TapOrchestrationService {
                         .idempotencyKey(idempotencyKey)
                         .build();
         sessionPort.recordTapEvent(cmd);
+        log.info(
+                "Recorded tap event in Session Service: deviceId={}, lockerId={}, tapType={}, result={}",
+                deviceCtx.getDeviceId(),
+                deviceCtx.getLockerId(),
+                tapType,
+                result);
     }
 
     private void sendErrorDisplaySafe(UUID deviceId, String title, String message) {
